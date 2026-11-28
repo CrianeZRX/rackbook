@@ -277,8 +277,15 @@ async fn set_user_proxy(store: S<'_>, id: String, account: String, local_port: u
     if tools > vpn_proxy::ALL_TOOLS || (tools != 0 && local_port == 0) {
         return Err("请填写有效的本机 HTTP / Mixed 代理端口和应用选项".into());
     }
-    let conn = store.proxy_connection(uid(&id)?, uid(&account)?).await?;
-    conn.update_user_proxy(local_port, tools).await
+    store.set_tool_proxy(uid(&id)?, uid(&account)?, local_port, tools).await
+}
+
+#[tauri::command]
+async fn set_vpn_auto_join(store: S<'_>, id: String, account: String, local_port: u16, enabled: bool) -> Result<vpn_proxy::ProxyStatus, String> {
+    if enabled && local_port == 0 {
+        return Err("请填写有效的本机 HTTP / Mixed 代理端口".into());
+    }
+    store.set_automatic_vpn(uid(&id)?, uid(&account)?, enabled.then_some(local_port)).await
 }
 
 #[tauri::command]
@@ -292,8 +299,7 @@ async fn term_open(store: S<'_>, id: String, cols: u32, rows: u32, image: Option
 
 #[tauri::command]
 async fn stop_vpn_session(store: S<'_>, id: String, account: String) -> Result<(), String> {
-    let conn = store.proxy_connection(uid(&id)?, uid(&account)?).await?;
-    conn.stop_vpn_session().await
+    store.stop_user_vpn_session(uid(&id)?, uid(&account)?).await
 }
 
 #[tauri::command]
@@ -608,7 +614,7 @@ pub fn run_app() {
         .invoke_handler(tauri::generate_handler![
             get_state, scan_configs, term_open, term_write, term_resize, term_close, save_server, delete_server, move_server, connect, disconnect, connect_all, disconnect_all,
             refresh, switch_account, reprobe, set_sudo_password, test_connection, forget_host_key, run, sudo, docker, change_crew_account,
-            docker_via_sudo, write_file, download, upload, open_terminal, set_prefs, go_background, show_main, get_user_proxy, set_user_proxy, stop_vpn_session,
+            docker_via_sudo, write_file, download, upload, open_terminal, set_prefs, go_background, show_main, get_user_proxy, set_user_proxy, set_vpn_auto_join, stop_vpn_session,
             float_resize, float_drag, reset_float, quit_app
         ])
         .run(tauri::generate_context!())

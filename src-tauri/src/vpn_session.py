@@ -32,6 +32,37 @@ PROFILE = Path.home() / ".config/rackbook/vpn-proxy/profile"
 BASE = Path.home() / ".config/rackbook/vpn-session"
 SOCKET = BASE / "s"
 PROJECT = Path(__file__).resolve()
+AUTO_BEGIN = b"# >>> Rackbook VPN auto join >>>\n"
+AUTO_END = b"# <<< Rackbook VPN auto join <<<\n"
+AUTO_HOOK = AUTO_BEGIN + b'''if [ "${RACKBOOK_VPN_SESSION:-}" != 1 ] && [ "${RACKBOOK_VPN_BYPASS:-}" != 1 ] &&
+    [ -t 0 ] && [ -t 1 ] && [ -f "$HOME/.config/rackbook/vpn-session/auto-join" ]; then
+    case "$-" in *i*)
+        if [ -n "${BASH_VERSION:-}" ] && [ -z "${BASH_EXECUTION_STRING:-}" ]; then
+            if [ "${VSCODE_INJECTION:-}" = 1 ]; then
+                case "${BASH_SOURCE[1]:-}" in
+                    */shellIntegration-bash.sh)
+                        export VSCODE_SHELL_ENV_REPORTING="${__vscode_shell_env_reporting:-}"
+                        exec python3 "$HOME/.config/rackbook/vpn-session/session.py" auto-shell bash injected "${BASH_SOURCE[1]}"
+                        ;;
+                esac
+            fi
+            if shopt -q login_shell; then
+                exec python3 "$HOME/.config/rackbook/vpn-session/session.py" auto-shell bash login
+            fi
+            exec python3 "$HOME/.config/rackbook/vpn-session/session.py" auto-shell bash interactive
+        elif [ -n "${ZSH_VERSION:-}" ] && [ -z "${ZSH_EXECUTION_STRING:-}" ]; then
+            if [ "${VSCODE_INJECTION:-}" = 1 ] && [ -n "${VSCODE_ZDOTDIR:-}" ]; then
+                export ZDOTDIR="$VSCODE_ZDOTDIR"
+            fi
+            if [[ -o login ]]; then
+                exec python3 "$HOME/.config/rackbook/vpn-session/session.py" auto-shell zsh login
+            fi
+            exec python3 "$HOME/.config/rackbook/vpn-session/session.py" auto-shell zsh interactive
+        fi
+        ;;
+    esac
+fi
+''' + AUTO_END
 
 
 class SessionError(Exception):
@@ -104,7 +135,7 @@ def socket_ready():
         try:
             stream.connect(str(SOCKET))
             return True
-        except (FileNotFoundError, ConnectionRefusedError):
+        except OSError:
             return False
 
 
@@ -372,19 +403,97 @@ def stop():
                 path.unlink()
 
 
-def shell():
+def managed_startup(contents, enabled):
+    lines = contents.splitlines(keepends=True)
+    begin = [i for i, line in enumerate(lines) if line.rstrip(b"\r\n") == AUTO_BEGIN.rstrip()]
+    end = [i for i, line in enumerate(lines) if line.rstrip(b"\r\n") == AUTO_END.rstrip()]
+    if begin or end:
+        if len(begin) != 1 or len(end) != 1 or begin[0] >= end[0]:
+            raise SessionError("终端配置中的 Rackbook 标记不完整")
+        del lines[begin[0]:end[0] + 1]
+    if enabled:
+        index = int(bool(lines and lines[0].startswith(b"#!")))
+        if index and not lines[0].endswith(b"\n"):
+            lines[0] += b"\n"
+        lines.insert(index, AUTO_HOOK)
+    return b"".join(lines)
+
+
+def auto_join(enabled):
+    directory = Path.home().resolve()
+    bash_login_files = [directory / item for item in (".bash_profile", ".bash_login", ".profile")]
+    if enabled:
+        selected_login = next((path for path in bash_login_files if path.is_file()), bash_login_files[-1])
+        files = [directory / ".bashrc", selected_login, directory / ".zshrc"]
+    else:
+        files = [directory / ".bashrc", *bash_login_files, directory / ".zshrc"]
+    with lock():
+        switch = BASE / "auto-join"
+        if not enabled and switch.exists():
+            switch.unlink()
+        changes = {}
+        for file in files:
+            if not enabled and not file.is_file():
+                continue
+            path = file.resolve()
+            if directory not in path.parents:
+                if enabled:
+                    raise SessionError("终端配置必须位于当前账户的主目录内")
+                continue
+            old = path.read_bytes() if path.is_file() else None
+            try:
+                contents = managed_startup(old or b"", enabled)
+            except SessionError:
+                if enabled:
+                    raise
+                continue
+            if contents != (old or b""):
+                mode = (path.stat().st_mode & 0o777) if old is not None else 0o600
+                changes[path] = (old, contents, mode)
+        written = []
+        try:
+            for path, (_, contents, mode) in changes.items():
+                write(path, contents, mode)
+                written.append(path)
+            if enabled:
+                write(switch, b"1\n")
+        except OSError:
+            for path in reversed(written):
+                old, _, mode = changes[path]
+                if old is None:
+                    path.unlink()
+                else:
+                    write(path, old, mode)
+            raise
+
+
+def shell(login=None, mode="login", auto=False, init_file=None):
+    if login is None:
+        login = os.environ.get("SHELL", "/bin/sh")
+    args = [login, "-l" if mode == "login" else "-i"]
+    if init_file is not None:
+        args = [login, "--init-file", init_file, "-i"]
     pid = ready()
-    if pid is None:
+    if auto and not (BASE / "auto-join").is_file():
+        os.environ["RACKBOOK_VPN_BYPASS"] = "1"
+        os.execvp(login, args)
+    if pid is None or (auto and not socket_ready()):
+        if auto:
+            print("Rackbook 代理会话暂未接通。回车退出，输入 direct 后回车可打开普通终端。", file=sys.stderr)
+            if sys.stdin.readline().strip() == "direct":
+                os.environ["RACKBOOK_VPN_BYPASS"] = "1"
+                os.execvp(login, args)
+            return
         raise SessionError("当前用户的代理会话尚未启动")
-    login = os.environ.get("SHELL", "/bin/sh")
     os.environ["RACKBOOK_VPN_SESSION"] = "1"
     os.execvp("nsenter", ["nsenter", "--preserve-credentials", "--user", "--net", "--mount",
-                          "--target", str(pid), "--", login, "-l"])
+                          "--target", str(pid), "--", *args])
 
 
 def main():
-    os.umask(0o077)
     command = sys.argv[1]
+    if command not in ("shell", "auto-shell"):
+        os.umask(0o077)
     if command == "prepare":
         prepare()
     elif command == "start":
@@ -403,6 +512,19 @@ def main():
             raise
     elif command == "shell":
         shell()
+    elif command == "auto-shell":
+        login, mode = sys.argv[2:4]
+        if login == "bash" and mode == "injected" and len(sys.argv) == 5:
+            init_file = Path(sys.argv[4])
+            if not init_file.is_absolute() or init_file.name != "shellIntegration-bash.sh":
+                raise SessionError("无法识别 VS Code 的 Bash 启动文件")
+            shell(login, auto=True, init_file=str(init_file))
+        elif login in ("bash", "zsh") and mode in ("login", "interactive"):
+            shell(login, mode, auto=True)
+        else:
+            raise SessionError("不支持此终端")
+    elif command in ("enable-auto", "disable-auto"):
+        auto_join(command == "enable-auto")
     elif command == "stop":
         stop()
     elif command == "status":

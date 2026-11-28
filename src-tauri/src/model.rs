@@ -50,6 +50,8 @@ pub struct Account {
     pub has_login_password: bool,
     pub has_sudo_password: bool,
     pub privilege: Privilege,
+    /// The local Mixed port explicitly authorized for this account's automatic VPN.
+    pub vpn_auto_port: Option<u16>,
 }
 
 impl Default for Account {
@@ -64,6 +66,7 @@ impl Default for Account {
             has_login_password: false,
             has_sudo_password: false,
             privilege: Privilege::Unknown,
+            vpn_auto_port: None,
         }
     }
 }

@@ -185,11 +185,19 @@ export async function invoke(cmd, a) {
     case 'docker': return navigatorOn(a.id) ? { code: 1, out: '', err: `领航员 ${activeUser(a.id)} 没有 sudo 权限，这个操作需要舰长` } : mockDocker(a.args);
     case 'change_crew_account': return mockChangeCrew(a);
     case 'get_user_proxy': return userProxies.get(a.account) || { tools: 0, localPort: 0, connected: false };
-    case 'stop_vpn_session': return;
+    case 'stop_vpn_session':
+    case 'set_vpn_auto_join':
     case 'set_user_proxy': {
       if (sv(a.id).activeAccount !== a.account) throw new Error('当前登舰账户已切换');
-      const status = { tools: a.tools, localPort: a.localPort, connected: !!a.tools };
+      const login = sv(a.id).accounts.find(login => login.id === a.account);
+      const previous = userProxies.get(a.account) || { tools: 0, localPort: 0, connected: false };
+      const status = cmd === 'set_user_proxy' ? { ...previous, tools: a.tools, localPort: a.localPort, connected: !!a.tools } : { ...previous };
+      const autoPort = cmd === 'set_vpn_auto_join' ? (a.enabled ? a.localPort : null) :
+        cmd === 'set_user_proxy' && login.vpnAutoPort ? a.localPort : null;
+      login.vpnAutoPort = autoPort;
+      status.auto = { port: autoPort, connected: !!autoPort };
       userProxies.set(a.account, status);
+      emit('servers', servers);
       return status;
     }
     case 'sudo': case 'run': return mockRun(a.cmd, a.id);

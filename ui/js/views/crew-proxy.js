@@ -15,16 +15,21 @@ export function mountUserProxy(el, id) {
       <label><input type="checkbox" data-proxy-bit="${all}"> 全部</label>
       ${apps.map(([bit, label]) => `<label><input type="checkbox" data-proxy-bit="${bit}"> ${label}</label>`).join('')}
     </div>
+    <div class="crew-proxy-tools">
+      <label><input type="checkbox" data-vpn-auto> 新终端自动加入代理</label>
+    </div>
+    <p class="muted small">Rackbook 保持连接即可，无需打开 App 内的终端。新开的 Bash、Zsh（含使用这些 Shell 的 VS Code 终端）和从中启动的后台任务共用 TCP、UDP 和 DNS 代理。已有终端需重开，已有任务需重新启动。</p>
     <div class="row">${btn('接通代理', { act: 'connect-proxy', cls: 'chip' })}</div>
     <div class="muted small" data-proxy-status role="status"></div>
     <details class="muted small"><summary>生效范围</summary>
       <p>当前 SSH 用户在任意终端重新运行应用即生效。Git 适用于 HTTP(S) 远程仓库。</p>
       <p>应用通过 Rackbook 的 SSH 隧道连接本机代理。关闭开关会恢复该工具此前的用户配置。</p>
-      <p>需要让其他命令和后台任务共用代理时，打开「终端 → 代理终端」。代理终端中的程序统一使用隔离网络。</p>
+      <p>自动加入只对当前 SSH 账户生效。代理断开时，可在恢复后重开终端，也可按提示手动直连。</p>
     </details>
   </section>`;
 
   const input = el.querySelector('[data-proxy-port]');
+  const autoJoin = el.querySelector('[data-vpn-auto]');
   const message = el.querySelector('[data-proxy-status]');
   const reconnect = el.querySelector('[data-act="connect-proxy"]');
   const switches = [...el.querySelectorAll('[data-proxy-bit]')];
@@ -32,9 +37,12 @@ export function mountUserProxy(el, id) {
   let token = 0, destroyed = false;
 
   const port = () => input.value !== '' && input.validity.valid ? Number(input.value) : 0;
+  const savedPort = () => status?.auto?.port || status?.localPort || 0;
 
   const render = () => {
     input.disabled = !account || pending;
+    autoJoin.checked = !!status?.auto?.port;
+    autoJoin.disabled = !status || pending;
     const mask = status?.tools || 0;
     for (const toggle of switches) {
       const bit = Number(toggle.dataset.proxyBit);
@@ -43,13 +51,16 @@ export function mountUserProxy(el, id) {
       toggle.disabled = !status || pending;
     }
     const retry = !status && !!error;
-    const changedPort = status && port() !== status.localPort;
+    const changedPort = status && (port() !== savedPort() || (mask && port() !== status.localPort));
     const canApply = status && port() && (changedPort || (mask && !status.connected));
     reconnect.disabled = !account || pending || (!retry && !canApply);
-    reconnect.textContent = retry ? '重新读取' : !mask ? '保存端口' : status.connected ? '应用端口' : '接通代理';
+    reconnect.textContent = retry ? '重新读取' : !mask && !autoJoin.checked ? '保存端口' :
+      mask && !status.connected ? '接通代理' : '应用端口';
+    const autoDetail = autoJoin.checked ? status.auto.connected ? ' 自动代理会话已接通。' :
+      ` 自动代理等待接通。${status.auto.error || ''}` : '';
     const detail = pending ? '正在更新代理设置…' : error || (!account ? '接通服务器后可管理。' : !status ? '正在读取设置…'
-      : !mask ? '代理已关闭。' : status.connected ? 'SSH 代理隧道已接通。'
-        : '应用选项已保存。请接通代理后使用。');
+      : (!mask ? autoJoin.checked ? '' : '代理已关闭。' : status.connected ? 'SSH 应用代理隧道已接通。'
+        : '应用选项已保存。请接通代理后使用。') + autoDetail);
     if (message.textContent !== detail) message.textContent = detail;
   };
 
@@ -59,11 +70,11 @@ export function mountUserProxy(el, id) {
       const result = await invoke('get_user_proxy', { id, account });
       if (destroyed || request !== token) return;
       status = result;
-      if (!background) input.value = result.localPort || '';
+      if (!background) input.value = savedPort() || '';
     } catch (e) {
       if (destroyed || request !== token) return;
       if (background) {
-        if (status) status = { ...status, connected: false };
+        if (status) status = { ...status, connected: false, auto: { ...status.auto, connected: false } };
       } else {
         error = e.message || String(e);
       }
@@ -71,22 +82,15 @@ export function mountUserProxy(el, id) {
     if (!destroyed && request === token) render();
   };
 
-  const apply = async (tools) => {
+  const save = async (command, options) => {
     if (!account || !status || pending) return;
-    const localPort = port() || (tools === 0 ? status.localPort : 0);
-    if (tools && !localPort) {
-      error = '请填写本机 VPN 的 HTTP / Mixed 代理端口。';
-      input.focus();
-      render();
-      return;
-    }
     const request = ++token;
     pending = true; error = ''; render();
     try {
-      const result = await invoke('set_user_proxy', { id, account, localPort, tools });
+      const result = await invoke(command, { id, account, ...options });
       if (destroyed || request !== token) return;
       status = result;
-      input.value = result.localPort || '';
+      input.value = savedPort() || options.localPort || '';
     } catch (e) {
       if (destroyed || request !== token) return;
       error = e.message || String(e);
@@ -94,6 +98,16 @@ export function mountUserProxy(el, id) {
       if (!destroyed && request === token) { pending = false; render(); }
     }
   };
+
+  const usePort = (action) => {
+    const localPort = port();
+    if (localPort) return action(localPort);
+    error = '请填写本机 VPN 的 HTTP / Mixed 代理端口。';
+    input.focus();
+    render();
+  };
+  const apply = (tools) => tools ? usePort(localPort => save('set_user_proxy', { localPort, tools })) :
+    save('set_user_proxy', { localPort: port() || savedPort(), tools });
 
   const update = () => {
     const config = server(id), login = active(config);
@@ -108,6 +122,11 @@ export function mountUserProxy(el, id) {
   };
 
   el.addEventListener('change', (event) => {
+    if (event.target === autoJoin) {
+      if (autoJoin.checked) usePort(localPort => save('set_vpn_auto_join', { localPort, enabled: true }));
+      else save('set_vpn_auto_join', { localPort: savedPort(), enabled: false });
+      return;
+    }
     const bit = Number(event.target.dataset.proxyBit);
     if (bit && status) {
       const tools = event.target.checked ? status.tools | bit : status.tools & ~bit;
@@ -120,7 +139,7 @@ export function mountUserProxy(el, id) {
     else { error = ''; render(); load(); }
   } });
   const timer = setInterval(() => {
-    if (account && !pending && status?.tools) load(true);
+    if (account && !pending && (status?.tools || status?.auto?.port)) load(true);
   }, 15_000);
   update();
   return { update, destroy() { destroyed = true; clearInterval(timer); } };

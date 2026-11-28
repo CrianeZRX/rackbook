@@ -34,7 +34,7 @@ export function mount(el, { id, image, onBack }) {
     </div></div>`;
 
   let term = null, fit = null, tid = null, unlisten = null, alive = true, ro = null, state = 'connecting';
-  let starting = false, vpn = false, stopping = false;
+  let starting = false, vpn = !image && !!acct?.vpnAutoPort, stopping = false;
   const pending = [];
   const setState = (s) => {
     state = s;

@@ -14,6 +14,7 @@ use crate::collector::{self, Raw};
 use crate::model::*;
 use crate::secrets;
 use crate::ssh::{Auth, Conn, Endpoint, KnownHosts};
+use crate::{vpn_proxy, vpn_session};
 
 pub type Emit = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
 
@@ -49,6 +50,7 @@ pub struct Store {
     conns: tokio::sync::Mutex<HashMap<Uuid, Arc<Conn>>>,
     dial_locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     sample_locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    vpn_settings: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     loops: Mutex<HashMap<Uuid, JoinHandle<()>>>,
     pub known: Arc<KnownHosts>,
     emit: Emit,
@@ -82,6 +84,7 @@ impl Store {
             conns: tokio::sync::Mutex::new(HashMap::new()),
             dial_locks: Mutex::new(HashMap::new()),
             sample_locks: Mutex::new(HashMap::new()),
+            vpn_settings: Mutex::new(HashMap::new()),
             loops: Mutex::new(HashMap::new()),
             emit,
             terms: Default::default(),
@@ -106,14 +109,18 @@ impl Store {
             let command = c.ensure_vpn_session().await?;
             (c, Some(command), None)
         } else {
-            let (command, auth) = match image {
+            let (mut command, auth) = match image {
                 Some(image) => {
                     let (cmd, auth) = self.image_shell(id, image, &tid).await?;
                     (Some(cmd), auth)
                 }
                 None => (None, None),
             };
-            (self.conn(id).await?, command, auth)
+            let conn = self.conn(id).await?;
+            if image.is_none() && conn.automatic_vpn_status().port.is_some() {
+                command = Some(vpn_session::ordinary_shell());
+            }
+            (conn, command, auth)
         };
         let (mut rd, wr) = c.shell(cols, rows, command.as_deref(), auth.as_ref().map(|(prompt, ready, password)| (prompt.as_str(), ready.as_str(), password.as_str())))
             .await.map_err(|e| crate::ssh::friendly(&e.to_string()))?;
@@ -277,7 +284,13 @@ impl Store {
         }
         let ep = Self::endpoint(&cfg)?;
         let c = Arc::new(Conn::connect(&ep, self.known.clone()).await.map_err(|e| e.to_string())?);
-        self.conns.lock().await.insert(id, c.clone());
+        let mut conns = self.conns.lock().await;
+        let current = self.server(id).filter(|current| {
+            !current.paused && current.active_account == cfg.active_account &&
+                current.active().is_some_and(|a| c.matches_target(current.host.trim(), current.port, a.user.trim()))
+        }).ok_or("登舰目标已改变，请重新连接")?;
+        c.resume_automatic_vpn(current.active().and_then(|a| a.vpn_auto_port));
+        conns.insert(id, c.clone());
         Ok(c)
     }
 
@@ -321,6 +334,57 @@ impl Store {
             return Err("登舰目标已改变，请重新打开代理设置".into());
         }
         Ok(conn)
+    }
+
+    fn remember_automatic_vpn(&self, id: Uuid, account: Uuid, conn: &Conn, port: Option<u16>) -> Result<(), String> {
+        {
+            let mut servers = self.servers.write().unwrap();
+            let server = servers.iter_mut().find(|s| s.id == id && !s.paused)
+                .ok_or("登舰目标已改变，请重新打开代理设置")?;
+            if !server.active().is_some_and(|a| a.id == account &&
+                conn.matches_target(server.host.trim(), server.port, a.user.trim())) {
+                return Err("登舰目标已改变，请重新打开代理设置".into());
+            }
+            server.accounts.iter_mut().find(|a| a.id == account).unwrap().vpn_auto_port = port;
+        }
+        self.persist();
+        self.emit_servers();
+        Ok(())
+    }
+
+    fn vpn_settings_lock(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        self.vpn_settings.lock().unwrap().entry(id).or_default().clone()
+    }
+
+    pub(crate) async fn set_automatic_vpn(&self, id: Uuid, account: Uuid, port: Option<u16>) -> Result<vpn_proxy::ProxyStatus, String> {
+        let lock = self.vpn_settings_lock(id);
+        let _update = lock.lock().await;
+        let conn = self.proxy_connection(id, account).await?;
+        conn.configure_automatic_vpn(port).await?;
+        self.remember_automatic_vpn(id, account, &conn, port)?;
+        vpn_proxy::read_status(&conn).await
+    }
+
+    pub(crate) async fn set_tool_proxy(&self, id: Uuid, account: Uuid, local_port: u16, tools: u8) -> Result<vpn_proxy::ProxyStatus, String> {
+        let lock = self.vpn_settings_lock(id);
+        let _update = lock.lock().await;
+        let conn = self.proxy_connection(id, account).await?;
+        if conn.automatic_vpn_status().port.is_some_and(|p| p != local_port) {
+            conn.configure_automatic_vpn(Some(local_port)).await?;
+            self.remember_automatic_vpn(id, account, &conn, Some(local_port))?;
+        }
+        conn.update_user_proxy(local_port, tools).await
+    }
+
+    pub(crate) async fn stop_user_vpn_session(&self, id: Uuid, account: Uuid) -> Result<(), String> {
+        let lock = self.vpn_settings_lock(id);
+        let _update = lock.lock().await;
+        let conn = self.proxy_connection(id, account).await?;
+        if conn.automatic_vpn_status().port.is_some() {
+            conn.configure_automatic_vpn(None).await?;
+            self.remember_automatic_vpn(id, account, &conn, None)?;
+        }
+        conn.stop_vpn_session().await
     }
 
     pub async fn run(&self, id: Uuid, cmd: &str, stdin: Option<&[u8]>, timeout: u64) -> RunOut {
@@ -701,10 +765,20 @@ exec userdel -- {q}"#)
             cfg.active_account = cfg.accounts.first().map(|a| a.id);
         }
         cfg.paused = false;
+        for account in &mut cfg.accounts {
+            account.vpn_auto_port = None;
+        }
         let existed;
         {
             let mut ss = self.servers.write().unwrap();
             if let Some(old) = ss.iter_mut().find(|s| s.id == cfg.id) {
+                if old.host.trim() == cfg.host.trim() && old.port == cfg.port {
+                    for account in &mut cfg.accounts {
+                        account.vpn_auto_port = old.accounts.iter()
+                            .find(|a| a.id == account.id && a.user.trim() == account.user.trim())
+                            .and_then(|a| a.vpn_auto_port);
+                    }
+                }
                 // forget secrets of removed accounts
                 for a in &old.accounts {
                     if !cfg.accounts.iter().any(|b| b.id == a.id) {

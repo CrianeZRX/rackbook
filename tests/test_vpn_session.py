@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import io
+import os
 from pathlib import Path
 import stat
 import tempfile
@@ -47,6 +48,44 @@ class VpnSessionTests(unittest.TestCase):
                 self.assertIsNone(session.tool_port())
                 profile.write_text("7897 7\nhttp://outside.test:45321\n")
                 self.assertIsNone(session.tool_port())
+
+    def test_auto_join_keeps_login_file_precedence_and_preserves_user_content(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            login = home / ".bash_login"
+            profile = home / ".profile"
+            shell_config = b"#!/bin/bash\n# custom profile\nPATH=/opt/bin:$PATH\n"
+            login.write_bytes(shell_config)
+            login.chmod(0o640)
+            profile.write_bytes(b"# lower priority\n")
+            base = home / ".config/rackbook/vpn-session"
+            with patch.object(session.Path, "home", return_value=home), patch.object(session, "BASE", base):
+                session.auto_join(True)
+                session.auto_join(True)
+                self.assertEqual(login.read_bytes(), b"#!/bin/bash\n" + session.AUTO_HOOK + shell_config.split(b"\n", 1)[1])
+                self.assertEqual(stat.S_IMODE(login.stat().st_mode), 0o640)
+                self.assertEqual(profile.read_bytes(), b"# lower priority\n")
+                self.assertTrue((base / "auto-join").is_file())
+                session.auto_join(False)
+                self.assertFalse((base / "auto-join").exists())
+                self.assertEqual(login.read_bytes(), shell_config)
+                self.assertEqual((home / ".bashrc").read_bytes(), b"")
+                self.assertEqual((home / ".zshrc").read_bytes(), b"")
+
+    def test_auto_join_never_falls_back_to_direct_without_a_choice(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            (base / "auto-join").touch()
+            with patch.object(session, "BASE", base), patch.object(session, "ready", return_value=42), \
+                    patch.object(session, "socket_ready", return_value=False), patch.object(session.sys, "stderr", io.StringIO()), \
+                    patch.object(session.os, "execvp", side_effect=SystemExit), patch.dict(os.environ) as environ, \
+                    patch.object(session.sys, "stdin", io.StringIO("\n")):
+                session.shell("bash", "interactive", auto=True)
+                session.os.execvp.assert_not_called()
+                with patch.object(session.sys, "stdin", io.StringIO("direct\n")), self.assertRaises(SystemExit):
+                    session.shell("bash", "interactive", auto=True)
+                session.os.execvp.assert_called_once_with("bash", ["bash", "-i"])
+                self.assertEqual(environ["RACKBOOK_VPN_BYPASS"], "1")
 
 
 if __name__ == "__main__":

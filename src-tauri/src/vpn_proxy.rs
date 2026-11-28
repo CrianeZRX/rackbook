@@ -19,6 +19,7 @@ pub(crate) struct ProxyStatus {
     pub local_port: u16,
     pub tools: u8,
     pub connected: bool,
+    pub auto: crate::vpn_session::AutoStatus,
 }
 
 const READ_PROFILE: &str = r#"sh -c 'f="$HOME/.config/rackbook/vpn-proxy/profile"
@@ -31,7 +32,7 @@ impl ProxyStatus {
         let local_port = fields.next().and_then(|value| value.parse().ok()).unwrap_or(0);
         let tools = fields.next().and_then(|value| value.parse().ok()).filter(|&n| n <= ALL_TOOLS).unwrap_or(0);
         let url = lines.next().unwrap_or_default();
-        (Self { local_port, tools, connected: false }, url)
+        (Self { local_port, tools, ..Default::default() }, url)
     }
 }
 
@@ -43,6 +44,7 @@ pub(crate) async fn read_status(connection: &crate::ssh::Conn) -> Result<ProxySt
     let text = String::from_utf8_lossy(&out.out);
     let (mut status, url) = ProxyStatus::parse(&text);
     status.connected = status.tools != 0 && connection.proxy_matches(status.local_port, url);
+    status.auto = connection.automatic_vpn_status();
     Ok(status)
 }
 

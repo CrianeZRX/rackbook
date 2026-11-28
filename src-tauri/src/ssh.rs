@@ -17,6 +17,12 @@ use crate::{vpn_session, vpn_udp};
 type ProxyRelays = Arc<Mutex<HashMap<u16, Arc<ProxyRelay>>>>;
 type SessionRelay = Arc<Mutex<Option<(String, Arc<ProxyRelay>)>>>;
 
+#[derive(Default)]
+struct AutomaticVpn {
+    status: vpn_session::AutoStatus,
+    running: bool,
+}
+
 /// Trust-on-first-use store of host key fingerprints, keyed by "host:port".
 pub struct KnownHosts {
     path: PathBuf,
@@ -145,6 +151,7 @@ pub struct Conn {
     proxy_update: tokio::sync::Mutex<()>,
     session_relay: SessionRelay,
     session_update: tokio::sync::Mutex<()>,
+    automatic_vpn: Mutex<AutomaticVpn>,
 }
 
 impl Drop for Conn {
@@ -278,6 +285,7 @@ impl Conn {
             proxy_update: tokio::sync::Mutex::new(()),
             session_relay,
             session_update: tokio::sync::Mutex::new(()),
+            automatic_vpn: Mutex::new(AutomaticVpn::default()),
         })
     }
 
@@ -323,21 +331,41 @@ impl Conn {
 
     pub(crate) async fn ensure_vpn_session(&self) -> Result<String, String> {
         let _update = self.session_update.lock().await;
-        let status = vpn_proxy::read_status(self).await?;
-        if status.local_port == 0 {
+        let approved_port = self.automatic_vpn_status().port;
+        let port = match approved_port {
+            Some(port) => port,
+            None => {
+                let saved = vpn_proxy::read_status(self).await?.local_port;
+                let relay = self.session_relay.lock().unwrap();
+                if saved != 0 { saved } else { relay.as_ref().map_or(0, |(_, relay)| relay.local_port) }
+            }
+        };
+        self.ensure_vpn_session_on_port(port, approved_port.is_some()).await?;
+        Ok(vpn_session::command("shell"))
+    }
+
+    async fn ensure_vpn_session_on_port(&self, port: u16, automatic: bool) -> Result<(), String> {
+        if port == 0 {
             return Err("请先在「船员 · 权限」中设置本机 HTTP / Mixed 代理端口".into());
         }
-        let reusable = self.session_relay.lock().unwrap().as_ref()
-            .is_some_and(|(_, relay)| relay.local_port == status.local_port);
-        if reusable && self.vpn_exec(&vpn_session::command("status"), None, 5).await
-            .is_ok_and(|out| out == r#"{"active": true}"#) {
-            return Ok(vpn_session::command("shell"));
+        let active_port = self.session_relay.lock().unwrap().as_ref().map(|(_, relay)| relay.local_port);
+        let reusable = active_port == Some(port);
+        if (!reusable || automatic) && !vpn_udp::supported(port).await {
+            if reusable { self.end_session_relay().await; }
+            return Err("代理会话需要本机 Mixed 端口支持 HTTP 和 SOCKS5 UDP（UDP ASSOCIATE 握手失败）".into());
         }
-        if !vpn_udp::supported(status.local_port).await {
-            return Err("代理终端需要本机 Mixed 端口同时支持 HTTP 和 SOCKS5 UDP（UDP ASSOCIATE 握手失败）".into());
+        if active_port.is_some() && self.vpn_exec(&vpn_session::command("status"), None, 5).await
+            .is_ok_and(|out| out == r#"{"active": true}"#) {
+            if let Some((_, relay)) = self.session_relay.lock().unwrap().as_mut() {
+                if !reusable {
+                    let previous = std::mem::replace(relay, ProxyRelay::private_session(port));
+                    previous.stop();
+                }
+                return Ok(());
+            }
         }
         self.end_session_relay().await;
-        let socket = self.vpn_exec(&vpn_session::install_command(), Some(vpn_session::SCRIPT), 15).await?;
+        let socket = self.vpn_exec(&vpn_session::install_command("prepare"), Some(vpn_session::SCRIPT), 15).await?;
         if !socket.starts_with('/') || !socket.ends_with("/vpn-session/s") || socket.contains('\n') {
             return Err("服务器返回了无效的代理会话套接字路径".into());
         }
@@ -345,13 +373,63 @@ impl Conn {
         if !matches!(tokio::time::timeout(Duration::from_secs(8), tunnel).await, Ok(Ok(()))) {
             return Err("无法建立 SSH 私有套接字转发，请检查服务器是否允许 StreamLocal 转发".into());
         }
-        *self.session_relay.lock().unwrap() = Some((socket, ProxyRelay::private_session(status.local_port)));
+        *self.session_relay.lock().unwrap() = Some((socket, ProxyRelay::private_session(port)));
         let start = format!("start {}", uuid::Uuid::new_v4().simple());
         if let Err(error) = self.vpn_exec(&vpn_session::command(&start), None, 110).await {
             self.end_session_relay().await;
             return Err(error);
         }
-        Ok(vpn_session::command("shell"))
+        Ok(())
+    }
+
+    pub(crate) fn automatic_vpn_status(&self) -> vpn_session::AutoStatus {
+        self.automatic_vpn.lock().unwrap().status.clone()
+    }
+
+    pub(crate) fn resume_automatic_vpn(self: &Arc<Self>, port: Option<u16>) {
+        let mut state = self.automatic_vpn.lock().unwrap();
+        if state.status.port != port {
+            state.status = vpn_session::AutoStatus { port, ..Default::default() };
+        }
+        if port.is_none() || state.running { return; }
+        state.running = true;
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(conn) = weak.upgrade() {
+                {
+                    let _update = conn.session_update.lock().await;
+                    let port = conn.automatic_vpn_status().port.filter(|_| conn.alive());
+                    let Some(port) = port else {
+                        conn.automatic_vpn.lock().unwrap().running = false;
+                        break;
+                    };
+                    let result = conn.ensure_vpn_session_on_port(port, true).await;
+                    let mut state = conn.automatic_vpn.lock().unwrap();
+                    if state.status.port == Some(port) {
+                        state.status.connected = result.is_ok();
+                        state.status.error = result.err();
+                    }
+                }
+                drop(conn);
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
+        });
+    }
+
+    pub(crate) async fn configure_automatic_vpn(self: &Arc<Self>, port: Option<u16>) -> Result<(), String> {
+        let _update = self.session_update.lock().await;
+        if let Some(port) = port {
+            self.ensure_vpn_session_on_port(port, true).await?;
+            self.vpn_exec(&vpn_session::install_command("enable-auto"), Some(vpn_session::SCRIPT), 15).await?;
+            self.resume_automatic_vpn(Some(port));
+            let mut state = self.automatic_vpn.lock().unwrap();
+            state.status.connected = true;
+            state.status.error = None;
+        } else {
+            self.vpn_exec(&vpn_session::install_command("disable-auto"), Some(vpn_session::SCRIPT), 15).await?;
+            self.resume_automatic_vpn(None);
+        }
+        Ok(())
     }
 
     pub(crate) async fn stop_vpn_session(&self) -> Result<(), String> {
@@ -414,7 +492,7 @@ impl Conn {
                 self.retire_proxy(old.remote_port).await;
             }
         }
-        Ok(ProxyStatus { local_port, tools, connected: relay.is_some() && self.alive() })
+        Ok(ProxyStatus { local_port, tools, connected: relay.is_some() && self.alive(), auto: self.automatic_vpn_status() })
     }
 
     pub async fn exec(&self, cmd: &str, stdin: Option<&[u8]>, timeout: Duration) -> Result<ExecOut> {
@@ -495,6 +573,7 @@ impl Conn {
     }
 
     pub async fn close(&self) {
+        self.automatic_vpn.lock().unwrap().status = Default::default();
         self.stop_proxies();
         let _ = self.handle.disconnect(Disconnect::ByApplication, "bye", "en").await;
     }
