@@ -11,7 +11,7 @@ use russh::client::{self, ChannelOpenHandle, KeyboardInteractiveAuthResponse};
 use russh::keys::{load_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{Channel, ChannelMsg, Disconnect};
 
-use crate::vpn_proxy::{self, ProxyRelay, ProxyStatus};
+use crate::vpn_proxy::{self, ProxyRelay, ProxyStatus, SiteProxy};
 use crate::{vpn_session, vpn_udp};
 
 type ProxyRelays = Arc<Mutex<HashMap<u16, Arc<ProxyRelay>>>>;
@@ -60,13 +60,15 @@ impl KnownHosts {
     }
 }
 
-struct Client {
+pub(crate) struct Client {
     known: Arc<KnownHosts>,
     host: String,
     mismatch: Arc<Mutex<Option<String>>>,
     proxies: ProxyRelays,
     session_relay: SessionRelay,
 }
+
+pub(crate) type SshHandle = client::Handle<Client>;
 
 impl client::Handler for Client {
     type Error = russh::Error;
@@ -145,10 +147,11 @@ pub struct ExecOut {
 }
 
 pub struct Conn {
-    handle: client::Handle<Client>,
+    handle: Arc<SshHandle>,
     target: (String, u16, String),
     proxies: ProxyRelays,
     proxy_update: tokio::sync::Mutex<()>,
+    site_proxy: Mutex<SiteProxy>,
     session_relay: SessionRelay,
     session_update: tokio::sync::Mutex<()>,
     automatic_vpn: Mutex<AutomaticVpn>,
@@ -279,10 +282,11 @@ impl Conn {
             })
         }
         Ok(Conn {
-            handle,
+            handle: Arc::new(handle),
             target: (ep.host.clone(), ep.port, ep.user.clone()),
             proxies,
             proxy_update: tokio::sync::Mutex::new(()),
+            site_proxy: Mutex::new(SiteProxy::default()),
             session_relay,
             session_update: tokio::sync::Mutex::new(()),
             automatic_vpn: Mutex::new(AutomaticVpn::default()),
@@ -300,6 +304,10 @@ impl Conn {
     pub(crate) fn proxy_matches(&self, local_port: u16, url: &str) -> bool {
         self.alive() && self.proxies.lock().unwrap().values().any(|relay|
             relay.local_port == local_port && relay.url() == url)
+    }
+
+    pub(crate) fn has_vpn_session(&self) -> bool {
+        self.session_relay.lock().unwrap().is_some()
     }
 
     fn stop_proxies(&self) {
@@ -331,6 +339,9 @@ impl Conn {
 
     pub(crate) async fn ensure_vpn_session(&self) -> Result<String, String> {
         let _update = self.session_update.lock().await;
+        if self.site_proxy().active() {
+            return Err("网站分流已启用，请使用普通终端，或关闭已选网站后再使用全流量代理终端".into());
+        }
         let approved_port = self.automatic_vpn_status().port;
         let port = match approved_port {
             Some(port) => port,
@@ -447,13 +458,43 @@ impl Conn {
             self.handle.cancel_tcpip_forward("127.0.0.1", u32::from(port))).await;
     }
 
-    pub(crate) async fn update_user_proxy(&self, local_port: u16, tools: u8) -> Result<ProxyStatus, String> {
+    pub(crate) fn site_proxy(&self) -> SiteProxy {
+        self.site_proxy.lock().unwrap().clone()
+    }
+
+    pub(crate) fn resume_site_proxy(self: &Arc<Self>, settings: SiteProxy) {
+        let active = settings.active();
+        *self.site_proxy.lock().unwrap() = settings.clone();
+        if !active { return; }
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(conn) = weak.upgrade() {
+                {
+                    let _update = conn.proxy_update.lock().await;
+                    if !conn.alive() || conn.site_proxy() != settings { return; }
+                    if conn.apply_user_proxy(settings.clone()).await.is_ok() { return; }
+                }
+                drop(conn);
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
+        });
+    }
+
+    pub(crate) async fn update_user_proxy(&self, settings: SiteProxy) -> Result<ProxyStatus, String> {
         let _update = self.proxy_update.lock().await;
+        self.apply_user_proxy(settings).await
+    }
+
+    async fn apply_user_proxy(&self, settings: SiteProxy) -> Result<ProxyStatus, String> {
+        let local_port = settings.port;
+        let tools = settings.tools;
+        let web = settings.active();
+        let was_web = self.site_proxy().active();
         let old = self.proxies.lock().unwrap().values().next().cloned();
         let mut started = None;
-        let relay = if tools == 0 {
+        let relay = if tools == 0 && !web {
             None
-        } else if let Some(relay) = old.as_ref().filter(|relay| relay.local_port == local_port) {
+        } else if let Some(relay) = old.as_ref().filter(|relay| relay.local_port == local_port && relay.splits_sites() == web) {
             Some(relay.clone())
         } else {
             let upstream = tokio::net::TcpStream::connect(("127.0.0.1", local_port));
@@ -466,18 +507,36 @@ impl Conn {
                 Ok(_) => return Err("服务器拒绝 SSH 远程端口转发，请检查 SSH 账户的转发权限".into()),
                 Err(_) => return Err("请求 SSH 远程端口转发超时".into()),
             };
-            let relay = ProxyRelay::new(local_port, remote_port);
+            let relay = ProxyRelay::new(local_port, remote_port, settings.clone(), &self.handle);
             self.proxies.lock().unwrap().insert(remote_port, relay.clone());
             started = Some(remote_port);
             Some(relay)
         };
+        let changing_web = web && old.as_ref().is_none_or(|relay| !relay.splits_sites());
+        if changing_web {
+            let action = vpn_session::install_command("enable-web");
+            if let Err(error) = self.vpn_exec(&action, Some(vpn_session::SCRIPT), 15).await {
+                if let Some(port) = started { self.retire_proxy(port).await; }
+                return Err(error);
+            }
+        } else if !web && was_web {
+            if let Err(error) = self.vpn_exec(&vpn_session::command("disable-web"), None, 10).await {
+                if let Some(port) = started { self.retire_proxy(port).await; }
+                return Err(error);
+            }
+        }
         let url = relay.as_ref().map(|relay| relay.url()).unwrap_or_default();
-        let script = vpn_proxy::install_script(local_port, tools, &url);
+        let script = vpn_proxy::install_script(local_port, tools, web, &url);
         let install = self.exec("python3 -", Some(script.as_bytes()), Duration::from_secs(12)).await;
         match install {
             Ok(out) if out.code == 0 => {}
             result => {
                 if let Some(port) = started { self.retire_proxy(port).await; }
+                if web != was_web {
+                    // The profile update is atomic, so restore the startup hook to match it.
+                    let action = if was_web { "enable-web" } else { "disable-web" };
+                    let _ = self.vpn_exec(&vpn_session::command(action), None, 10).await;
+                }
                 return Err(match result {
                     Ok(out) if out.code == 127 => "服务器需要 python3 来更新当前用户的工具配置".into(),
                     Ok(out) => String::from_utf8_lossy(&out.err).lines().last()
@@ -492,7 +551,13 @@ impl Conn {
                 self.retire_proxy(old.remote_port).await;
             }
         }
-        Ok(ProxyStatus { local_port, tools, connected: relay.is_some() && self.alive(), auto: self.automatic_vpn_status() })
+        if let Some(relay) = &relay { relay.set_sites(settings.clone()); }
+        *self.site_proxy.lock().unwrap() = settings.clone();
+        Ok(ProxyStatus {
+            local_port, tools, connected: relay.is_some() && self.alive(),
+            auto: self.automatic_vpn_status(), sites: settings.sites,
+            domains: settings.domains, session: self.has_vpn_session(),
+        })
     }
 
     pub async fn exec(&self, cmd: &str, stdin: Option<&[u8]>, timeout: Duration) -> Result<ExecOut> {

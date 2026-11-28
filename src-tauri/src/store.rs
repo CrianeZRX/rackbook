@@ -289,7 +289,14 @@ impl Store {
             !current.paused && current.active_account == cfg.active_account &&
                 current.active().is_some_and(|a| c.matches_target(current.host.trim(), current.port, a.user.trim()))
         }).ok_or("登舰目标已改变，请重新连接")?;
-        c.resume_automatic_vpn(current.active().and_then(|a| a.vpn_auto_port));
+        if let Some(account) = current.active() {
+            if let Some(settings) = &account.vpn_site_proxy {
+                c.resume_site_proxy(settings.clone());
+            }
+            if !c.site_proxy().active() {
+                c.resume_automatic_vpn(account.vpn_auto_port);
+            }
+        }
         conns.insert(id, c.clone());
         Ok(c)
     }
@@ -336,7 +343,7 @@ impl Store {
         Ok(conn)
     }
 
-    fn remember_automatic_vpn(&self, id: Uuid, account: Uuid, conn: &Conn, port: Option<u16>) -> Result<(), String> {
+    fn remember_vpn_settings(&self, id: Uuid, account: Uuid, conn: &Conn) -> Result<(), String> {
         {
             let mut servers = self.servers.write().unwrap();
             let server = servers.iter_mut().find(|s| s.id == id && !s.paused)
@@ -345,7 +352,10 @@ impl Store {
                 conn.matches_target(server.host.trim(), server.port, a.user.trim())) {
                 return Err("登舰目标已改变，请重新打开代理设置".into());
             }
-            server.accounts.iter_mut().find(|a| a.id == account).unwrap().vpn_auto_port = port;
+            let login = server.accounts.iter_mut().find(|a| a.id == account).unwrap();
+            login.vpn_auto_port = conn.automatic_vpn_status().port;
+            let sites = conn.site_proxy();
+            login.vpn_site_proxy = (sites.active() || !sites.domains.is_empty()).then_some(sites);
         }
         self.persist();
         self.emit_servers();
@@ -360,20 +370,63 @@ impl Store {
         let lock = self.vpn_settings_lock(id);
         let _update = lock.lock().await;
         let conn = self.proxy_connection(id, account).await?;
+        if port.is_some() && conn.site_proxy().active() {
+            return Err("请先关闭已选的网站，再开启全流量代理".into());
+        }
         conn.configure_automatic_vpn(port).await?;
-        self.remember_automatic_vpn(id, account, &conn, port)?;
+        self.remember_vpn_settings(id, account, &conn)?;
         vpn_proxy::read_status(&conn).await
     }
 
-    pub(crate) async fn set_tool_proxy(&self, id: Uuid, account: Uuid, local_port: u16, tools: u8) -> Result<vpn_proxy::ProxyStatus, String> {
+    pub(crate) async fn set_tool_proxy(&self, id: Uuid, account: Uuid, local_port: u16, tools: u8,
+        sites: Option<u8>, domains: Option<Vec<vpn_proxy::CustomSite>>,
+    ) -> Result<vpn_proxy::ProxyStatus, String> {
         let lock = self.vpn_settings_lock(id);
         let _update = lock.lock().await;
         let conn = self.proxy_connection(id, account).await?;
-        if conn.automatic_vpn_status().port.is_some_and(|p| p != local_port) {
-            conn.configure_automatic_vpn(Some(local_port)).await?;
-            self.remember_automatic_vpn(id, account, &conn, Some(local_port))?;
+        let mut settings = conn.site_proxy();
+        settings.port = local_port;
+        settings.tools = tools;
+        if let Some(sites) = sites { settings.sites = sites; }
+        if let Some(domains) = domains { settings.domains = domains; }
+        settings.normalize()?;
+        let auto = conn.automatic_vpn_status().port;
+        if settings.active() && auto.is_some() {
+            return Err("请先关闭全流量代理，再选择网站".into());
         }
-        conn.update_user_proxy(local_port, tools).await
+        if local_port == 0 && (settings.active() || tools != 0 || auto.is_some()) {
+            return Err("请填写有效的本机 HTTP / Mixed 代理端口".into());
+        }
+        if auto.is_some_and(|p| p != local_port) {
+            conn.configure_automatic_vpn(Some(local_port)).await?;
+            self.remember_vpn_settings(id, account, &conn)?;
+        }
+        let result = conn.update_user_proxy(settings).await?;
+        self.remember_vpn_settings(id, account, &conn)?;
+        Ok(result)
+    }
+
+    pub(crate) async fn cancel_user_proxy(&self, id: Uuid, account: Uuid) -> Result<vpn_proxy::ProxyStatus, String> {
+        let lock = self.vpn_settings_lock(id);
+        let _update = lock.lock().await;
+        let conn = self.proxy_connection(id, account).await?;
+        let saved = vpn_proxy::read_status(&conn).await?;
+        let port = saved.auto.port.unwrap_or(saved.local_port);
+        if saved.auto.port.is_some() {
+            conn.configure_automatic_vpn(None).await?;
+            self.remember_vpn_settings(id, account, &conn)?;
+        }
+        let mut settings = conn.site_proxy();
+        settings.port = port;
+        settings.tools = 0;
+        settings.sites = 0;
+        for site in &mut settings.domains { site.enabled = false; }
+        conn.update_user_proxy(settings).await?;
+        self.remember_vpn_settings(id, account, &conn)?;
+        if saved.auto.port.is_some() || conn.has_vpn_session() {
+            conn.stop_vpn_session().await?;
+        }
+        vpn_proxy::read_status(&conn).await
     }
 
     pub(crate) async fn stop_user_vpn_session(&self, id: Uuid, account: Uuid) -> Result<(), String> {
@@ -382,7 +435,7 @@ impl Store {
         let conn = self.proxy_connection(id, account).await?;
         if conn.automatic_vpn_status().port.is_some() {
             conn.configure_automatic_vpn(None).await?;
-            self.remember_automatic_vpn(id, account, &conn, None)?;
+            self.remember_vpn_settings(id, account, &conn)?;
         }
         conn.stop_vpn_session().await
     }
@@ -767,6 +820,7 @@ exec userdel -- {q}"#)
         cfg.paused = false;
         for account in &mut cfg.accounts {
             account.vpn_auto_port = None;
+            account.vpn_site_proxy = None;
         }
         let existed;
         {
@@ -774,9 +828,10 @@ exec userdel -- {q}"#)
             if let Some(old) = ss.iter_mut().find(|s| s.id == cfg.id) {
                 if old.host.trim() == cfg.host.trim() && old.port == cfg.port {
                     for account in &mut cfg.accounts {
-                        account.vpn_auto_port = old.accounts.iter()
-                            .find(|a| a.id == account.id && a.user.trim() == account.user.trim())
-                            .and_then(|a| a.vpn_auto_port);
+                        if let Some(previous) = old.accounts.iter().find(|a| a.id == account.id && a.user.trim() == account.user.trim()) {
+                            account.vpn_auto_port = previous.vpn_auto_port;
+                            account.vpn_site_proxy = previous.vpn_site_proxy.clone();
+                        }
                     }
                 }
                 // forget secrets of removed accounts

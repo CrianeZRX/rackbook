@@ -17,6 +17,22 @@ NEW_PROXY = "http://rackbook:new-token@127.0.0.1:42345"
 
 
 class UserProxyTests(unittest.TestCase):
+    def test_web_proxy_environment_is_removed_without_changing_other_settings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            git = home / ".gitconfig"
+            git.write_text("# custom settings\n")
+            config = home / vpn_profile.PROXY_DIR / "web.env"
+            vpn_profile.configure(home, None, 7890, 0, PROXY, sites=1)
+            self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
+            output = subprocess.check_output(
+                ["/bin/sh", "-c", '. "$1"; printf "%s\n" "$http_proxy" "$HTTPS_PROXY"', "test", str(config)], text=True,
+            )
+            self.assertEqual(output.splitlines(), [PROXY, PROXY])
+            vpn_profile.configure(home, None, 7890, 0, "")
+            self.assertFalse(config.exists())
+            self.assertEqual(git.read_text(), "# custom settings\n")
+
     def test_tools_are_independent_and_previous_values_are_restored(self):
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder)

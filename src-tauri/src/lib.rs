@@ -273,11 +273,18 @@ async fn get_user_proxy(store: S<'_>, id: String, account: String) -> Result<vpn
 }
 
 #[tauri::command]
-async fn set_user_proxy(store: S<'_>, id: String, account: String, local_port: u16, tools: u8) -> Result<vpn_proxy::ProxyStatus, String> {
-    if tools > vpn_proxy::ALL_TOOLS || (tools != 0 && local_port == 0) {
-        return Err("请填写有效的本机 HTTP / Mixed 代理端口和应用选项".into());
+async fn set_user_proxy(store: S<'_>, id: String, account: String, local_port: u16, tools: u8,
+    sites: Option<u8>, domains: Option<Vec<vpn_proxy::CustomSite>>,
+) -> Result<vpn_proxy::ProxyStatus, String> {
+    if tools > vpn_proxy::ALL_TOOLS || sites.is_some_and(|sites| sites > vpn_proxy::ALL_SITES) {
+        return Err("无效的代理应用或网站选项".into());
     }
-    store.set_tool_proxy(uid(&id)?, uid(&account)?, local_port, tools).await
+    store.set_tool_proxy(uid(&id)?, uid(&account)?, local_port, tools, sites, domains).await
+}
+
+#[tauri::command]
+async fn cancel_user_proxy(store: S<'_>, id: String, account: String) -> Result<vpn_proxy::ProxyStatus, String> {
+    store.cancel_user_proxy(uid(&id)?, uid(&account)?).await
 }
 
 #[tauri::command]
@@ -614,7 +621,7 @@ pub fn run_app() {
         .invoke_handler(tauri::generate_handler![
             get_state, scan_configs, term_open, term_write, term_resize, term_close, save_server, delete_server, move_server, connect, disconnect, connect_all, disconnect_all,
             refresh, switch_account, reprobe, set_sudo_password, test_connection, forget_host_key, run, sudo, docker, change_crew_account,
-            docker_via_sudo, write_file, download, upload, open_terminal, set_prefs, go_background, show_main, get_user_proxy, set_user_proxy, set_vpn_auto_join, stop_vpn_session,
+            docker_via_sudo, write_file, download, upload, open_terminal, set_prefs, go_background, show_main, get_user_proxy, set_user_proxy, cancel_user_proxy, set_vpn_auto_join, stop_vpn_session,
             float_resize, float_drag, reset_float, quit_app
         ])
         .run(tauri::generate_context!())

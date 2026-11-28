@@ -184,17 +184,39 @@ export async function invoke(cmd, a) {
     // a navigator outside the docker group: refused, like the real backend
     case 'docker': return navigatorOn(a.id) ? { code: 1, out: '', err: `领航员 ${activeUser(a.id)} 没有 sudo 权限，这个操作需要舰长` } : mockDocker(a.args);
     case 'change_crew_account': return mockChangeCrew(a);
-    case 'get_user_proxy': return userProxies.get(a.account) || { tools: 0, localPort: 0, connected: false };
+    case 'get_user_proxy': return userProxies.get(a.account) || { tools: 0, sites: 0, domains: [], localPort: 0, connected: false };
+    case 'cancel_user_proxy':
     case 'stop_vpn_session':
     case 'set_vpn_auto_join':
     case 'set_user_proxy': {
       if (sv(a.id).activeAccount !== a.account) throw new Error('当前登舰账户已切换');
       const login = sv(a.id).accounts.find(login => login.id === a.account);
-      const previous = userProxies.get(a.account) || { tools: 0, localPort: 0, connected: false };
-      const status = cmd === 'set_user_proxy' ? { ...previous, tools: a.tools, localPort: a.localPort, connected: !!a.tools } : { ...previous };
+      const previous = userProxies.get(a.account) || { tools: 0, sites: 0, domains: [], localPort: 0, connected: false };
+      const status = { ...previous };
+      if (cmd === 'set_user_proxy') {
+        status.tools = a.tools;
+        status.localPort = a.localPort;
+        status.sites = a.sites ?? previous.sites;
+        const seen = new Set();
+        status.domains = (a.domains ?? previous.domains).map(site => {
+          const input = site.domain.trim().replace(/^\*\./, '');
+          if (!/^[^\s\/:@?#%]+\.[^\s\/:@?#%]+$/.test(input)) throw new Error('请填写有效的网站域名（例如 example.com）');
+          const domain = new URL('https://' + input).hostname.replace(/\.$/, '');
+          if (seen.has(domain)) throw new Error('已添加域名 ' + domain);
+          seen.add(domain);
+          return { domain, enabled: site.enabled };
+        });
+        status.connected = !!(status.tools || status.sites || status.domains.some(site => site.enabled));
+      } else if (cmd === 'cancel_user_proxy') {
+        status.localPort = previous.auto?.port || previous.localPort;
+        status.tools = status.sites = 0;
+        status.connected = status.session = false;
+        status.domains = previous.domains.map(site => ({ ...site, enabled: false }));
+      }
       const autoPort = cmd === 'set_vpn_auto_join' ? (a.enabled ? a.localPort : null) :
         cmd === 'set_user_proxy' && login.vpnAutoPort ? a.localPort : null;
       login.vpnAutoPort = autoPort;
+      login.vpnSiteProxy = { sites: status.sites, domains: status.domains };
       status.auto = { port: autoPort, connected: !!autoPort };
       userProxies.set(a.account, status);
       emit('servers', servers);

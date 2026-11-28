@@ -63,6 +63,16 @@ AUTO_HOOK = AUTO_BEGIN + b'''if [ "${RACKBOOK_VPN_SESSION:-}" != 1 ] && [ "${RAC
     esac
 fi
 ''' + AUTO_END
+WEB_BEGIN = b"# >>> Rackbook VPN websites >>>\n"
+WEB_END = b"# <<< Rackbook VPN websites <<<\n"
+WEB_HOOK = WEB_BEGIN + b'''case "$-" in *i*)
+    if [ "${RACKBOOK_VPN_SESSION:-}" != 1 ] && [ -z "${BASH_EXECUTION_STRING:-}" ] &&
+        [ -z "${ZSH_EXECUTION_STRING:-}" ] && [ -r "$HOME/.config/rackbook/vpn-proxy/web.env" ]; then
+        . "$HOME/.config/rackbook/vpn-proxy/web.env"
+    fi
+    ;;
+esac
+''' + WEB_END
 
 
 class SessionError(Exception):
@@ -403,23 +413,24 @@ def stop():
                 path.unlink()
 
 
-def managed_startup(contents, enabled):
+def managed_startup(contents, enabled, web=False):
+    start, finish, hook = (WEB_BEGIN, WEB_END, WEB_HOOK) if web else (AUTO_BEGIN, AUTO_END, AUTO_HOOK)
     lines = contents.splitlines(keepends=True)
-    begin = [i for i, line in enumerate(lines) if line.rstrip(b"\r\n") == AUTO_BEGIN.rstrip()]
-    end = [i for i, line in enumerate(lines) if line.rstrip(b"\r\n") == AUTO_END.rstrip()]
+    begin = [i for i, line in enumerate(lines) if line.rstrip(b"\r\n") == start.rstrip()]
+    end = [i for i, line in enumerate(lines) if line.rstrip(b"\r\n") == finish.rstrip()]
     if begin or end:
         if len(begin) != 1 or len(end) != 1 or begin[0] >= end[0]:
             raise SessionError("终端配置中的 Rackbook 标记不完整")
         del lines[begin[0]:end[0] + 1]
     if enabled:
-        index = int(bool(lines and lines[0].startswith(b"#!")))
-        if index and not lines[0].endswith(b"\n"):
-            lines[0] += b"\n"
-        lines.insert(index, AUTO_HOOK)
+        index = len(lines) if web else int(bool(lines and lines[0].startswith(b"#!")))
+        if index and not lines[index - 1].endswith(b"\n"):
+            lines[index - 1] += b"\n"
+        lines.insert(index, hook)
     return b"".join(lines)
 
 
-def auto_join(enabled):
+def auto_join(enabled, web=False):
     directory = Path.home().resolve()
     bash_login_files = [directory / item for item in (".bash_profile", ".bash_login", ".profile")]
     if enabled:
@@ -429,7 +440,7 @@ def auto_join(enabled):
         files = [directory / ".bashrc", *bash_login_files, directory / ".zshrc"]
     with lock():
         switch = BASE / "auto-join"
-        if not enabled and switch.exists():
+        if not web and not enabled and switch.exists():
             switch.unlink()
         changes = {}
         for file in files:
@@ -442,7 +453,7 @@ def auto_join(enabled):
                 continue
             old = path.read_bytes() if path.is_file() else None
             try:
-                contents = managed_startup(old or b"", enabled)
+                contents = managed_startup(old or b"", enabled, web)
             except SessionError:
                 if enabled:
                     raise
@@ -455,7 +466,7 @@ def auto_join(enabled):
             for path, (_, contents, mode) in changes.items():
                 write(path, contents, mode)
                 written.append(path)
-            if enabled:
+            if enabled and not web:
                 write(switch, b"1\n")
         except OSError:
             for path in reversed(written):
@@ -525,6 +536,8 @@ def main():
             raise SessionError("不支持此终端")
     elif command in ("enable-auto", "disable-auto"):
         auto_join(command == "enable-auto")
+    elif command in ("enable-web", "disable-web"):
+        auto_join(command == "enable-web", web=True)
     elif command == "stop":
         stop()
     elif command == "status":

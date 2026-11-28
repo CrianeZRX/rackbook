@@ -19,11 +19,14 @@ const b64 = (s) => { const bin = atob(s); const u = new Uint8Array(bin.length); 
 
 export function mount(el, { id, image, onBack }) {
   const acct = active(server(id));
+  const web = acct?.vpnSiteProxy;
+  const siteProxy = !!(web?.sites || web?.domains?.some(site => site.enabled));
   const title = image ? '镜像终端' : '终端 · 交互式';
   const target = image?.repo || (acct?.user || '') + '@' + (server(id)?.host || '');
   const note = image
     ? '通过 /bin/sh 访问镜像。终端关闭时，临时容器会清理。'
-    : '真正的交互式 shell，跑在这艘船现有的 SSH 连接上：vim、htop、tmux 都能用。Ctrl+Shift+C / V 复制粘贴；窗口大小会自动同步给服务器。';
+    : siteProxy ? '已开启网站分流。支持 HTTP(S) 代理的程序会按所选域名分流。'
+      : '真正的交互式 shell，跑在这艘船现有的 SSH 连接上：vim、htop、tmux 都能用。Ctrl+Shift+C / V 复制粘贴；窗口大小会自动同步给服务器。';
   el.innerHTML = `<div class="page" style="padding-top:18px;flex:1;min-height:0">
     <div class="card sk" style="flex:1;min-height:0">
       <div class="head"><span class="kicker">Terminal</span><span class="h" id="ttitle">${title}</span>
@@ -47,7 +50,7 @@ export function mount(el, { id, image, onBack }) {
     t.className = 'small ' + (s === 'open' ? 'okc' : s === 'closed' ? 'red' : 'muted');
     el.querySelector('#tbtns').innerHTML = btn('清屏', { act: 'clear', cls: 'chip' }) +
       btn(s === 'open' ? '重新开一个' : '重新连接', { act: 'reopen', cls: 'chip', disabled: starting }) +
-      (!image ? btn(vpn ? '普通终端' : '代理终端', { act: 'vpn', cls: vpn ? 'chip active' : 'chip', disabled: starting || stopping || !acct?.id }) : '') +
+      (!image && !siteProxy ? btn(vpn ? '普通终端' : '代理终端', { act: 'vpn', cls: vpn ? 'chip active' : 'chip', disabled: starting || stopping || !acct?.id }) : '') +
       (vpn ? btn('停止代理会话', { act: 'stop-vpn', cls: 'chip danger', disabled: starting || stopping }) : '') +
       (onBack ? btn('返回镜像', { act: 'back', cls: 'chip' }) :
         isTauri && !vpn ? btn('在系统终端打开', { act: 'external', cls: 'chip', title: '用 Windows Terminal / macOS 终端 / gnome-terminal 打开 ssh' }) : '');

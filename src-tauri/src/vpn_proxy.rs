@@ -1,8 +1,9 @@
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use tauri::Url;
 use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{watch, Semaphore};
@@ -11,7 +12,45 @@ use uuid::Uuid;
 use crate::vpn_udp;
 
 pub(crate) const ALL_TOOLS: u8 = 7;
+pub(crate) const ALL_SITES: u8 = 7;
 const MAX_HEADERS: usize = 32 * 1024;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CustomSite {
+    pub domain: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteProxy {
+    pub port: u16,
+    pub sites: u8,
+    pub tools: u8,
+    #[serde(default)]
+    pub domains: Vec<CustomSite>,
+}
+
+impl SiteProxy {
+    pub fn active(&self) -> bool {
+        self.sites != 0 || self.domains.iter().any(|site| site.enabled)
+    }
+
+    fn matches(&self, host: &str) -> bool {
+        site_matches(self.sites, host) || self.domains.iter().any(|site| site.enabled && domain_matches(host, &site.domain))
+    }
+
+    pub fn normalize(&mut self) -> Result<(), String> {
+        for i in 0..self.domains.len() {
+            let domain = normalized_domain(&self.domains[i].domain).ok_or("请填写有效的网站域名（例如 example.com）")?;
+            if self.domains[..i].iter().any(|site| site.domain == domain) {
+                return Err(format!("已添加域名 {domain}"));
+            }
+            self.domains[i].domain = domain;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +59,9 @@ pub(crate) struct ProxyStatus {
     pub tools: u8,
     pub connected: bool,
     pub auto: crate::vpn_session::AutoStatus,
+    pub sites: u8,
+    pub domains: Vec<CustomSite>,
+    pub session: bool,
 }
 
 const READ_PROFILE: &str = r#"sh -c 'f="$HOME/.config/rackbook/vpn-proxy/profile"
@@ -43,14 +85,18 @@ pub(crate) async fn read_status(connection: &crate::ssh::Conn) -> Result<ProxySt
     }
     let text = String::from_utf8_lossy(&out.out);
     let (mut status, url) = ProxyStatus::parse(&text);
-    status.connected = status.tools != 0 && connection.proxy_matches(status.local_port, url);
+    let settings = connection.site_proxy();
+    status.connected = (status.tools != 0 || settings.active()) && connection.proxy_matches(status.local_port, url);
+    status.sites = settings.sites;
+    status.domains = settings.domains;
     status.auto = connection.automatic_vpn_status();
+    status.session = connection.has_vpn_session();
     Ok(status)
 }
 
-pub(crate) fn install_script(local_port: u16, tools: u8, url: &str) -> String {
+pub(crate) fn install_script(local_port: u16, tools: u8, web: bool, url: &str) -> String {
     let script = include_str!("vpn_profile.py");
-    format!("local_port = {local_port}\ntools = {tools}\nproxy_url = {url:?}\n{script}")
+    format!("local_port = {local_port}\ntools = {tools}\nsites = {}\nproxy_url = {url:?}\n{script}", u8::from(web))
 }
 
 pub(crate) struct ProxyRelay {
@@ -58,16 +104,19 @@ pub(crate) struct ProxyRelay {
     pub remote_port: u16,
     token: String,
     authorization: Option<String>,
+    sites: RwLock<SiteProxy>,
+    ssh: Option<Weak<crate::ssh::SshHandle>>,
     stop: watch::Sender<bool>,
     slots: Semaphore,
 }
 
 impl ProxyRelay {
-    pub fn new(local_port: u16, remote_port: u16) -> Arc<Self> {
+    pub fn new(local_port: u16, remote_port: u16, sites: SiteProxy, ssh: &Arc<crate::ssh::SshHandle>) -> Arc<Self> {
         let token = Uuid::new_v4().simple().to_string();
         let authorization = STANDARD.encode(format!("rackbook:{token}"));
         Arc::new(Self {
             local_port, remote_port, token, authorization: Some(authorization),
+            sites: RwLock::new(sites), ssh: Some(Arc::downgrade(ssh)),
             stop: watch::channel(false).0, slots: Semaphore::new(32),
         })
     }
@@ -76,12 +125,21 @@ impl ProxyRelay {
     pub(crate) fn private_session(local_port: u16) -> Arc<Self> {
         Arc::new(Self {
             local_port, remote_port: 0, token: String::new(), authorization: None,
+            sites: RwLock::new(SiteProxy::default()), ssh: None,
             stop: watch::channel(false).0, slots: Semaphore::new(96),
         })
     }
 
     pub fn url(&self) -> String {
         format!("http://rackbook:{}@127.0.0.1:{}", self.token, self.remote_port)
+    }
+
+    pub fn splits_sites(&self) -> bool {
+        self.sites.read().unwrap().active()
+    }
+
+    pub fn set_sites(&self, sites: SiteProxy) {
+        *self.sites.write().unwrap() = sites;
     }
 
     pub fn stop(&self) {
@@ -103,7 +161,7 @@ impl ProxyRelay {
         let Ok(Ok(request)) = tokio::time::timeout(Duration::from_secs(10), read_request(remote)).await else {
             return Ok(());
         };
-        let Some(header) = authorize(&request, self.authorization.as_deref()) else {
+        let Some(mut header) = authorize(&request, self.authorization.as_deref()) else {
             return remote.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Rackbook\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
         };
         if self.authorization.is_none() && header.split(|&c| c == b'\n').next()
@@ -113,6 +171,32 @@ impl ProxyRelay {
             remote.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
             return vpn_udp::serve(remote, self.local_port).await;
         }
+        if self.splits_sites() {
+            let Some(target) = SiteTarget::parse(&header) else {
+                return remote.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await;
+            };
+            let matched = self.sites.read().unwrap().matches(&target.host);
+            if !matched {
+                let Some(ssh) = self.ssh.as_ref().and_then(Weak::upgrade) else { return Ok(()); };
+                let channel = tokio::time::timeout(Duration::from_secs(8), ssh.channel_open_direct_tcpip(
+                    target.host.as_str(), u32::from(target.port), "127.0.0.1", u32::from(self.remote_port),
+                )).await;
+                let Ok(Ok(channel)) = channel else {
+                    return remote.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                };
+                let mut upstream = channel.into_stream();
+                if target.connect {
+                    remote.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
+                    upstream.write_all(&header[target.body_offset..]).await?;
+                } else {
+                    upstream.write_all(&target.origin_request(&header)).await?;
+                }
+                io::copy_bidirectional(remote, &mut upstream).await?;
+                return Ok(());
+            }
+            let uri = if target.connect { &target.authority } else { &target.absolute };
+            header = target.http_request(&header, uri);
+        }
         let upstream = TcpStream::connect(("127.0.0.1", self.local_port));
         let Ok(Ok(mut upstream)) = tokio::time::timeout(Duration::from_secs(5), upstream).await else {
             return remote.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
@@ -120,6 +204,100 @@ impl ProxyRelay {
         upstream.write_all(&header).await?;
         io::copy_bidirectional(remote, &mut upstream).await?;
         Ok(())
+    }
+}
+
+fn site_matches(sites: u8, host: &str) -> bool {
+    let groups: [(u8, &[&str]); 3] = [
+        (1, &["google.com", "googleapis.com", "gstatic.com", "googleusercontent.com", "ggpht.com", "gvt1.com"]),
+        (2, &["huggingface.co", "hf.co"]),
+        (4, &["github.com", "githubusercontent.com", "githubassets.com", "github.io", "ghcr.io"]),
+    ];
+    groups.iter().any(|(bit, domains)| sites & bit != 0 && domains.iter().any(|domain| domain_matches(host, domain)))
+}
+
+fn domain_matches(host: &str, domain: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host == domain || host.strip_suffix(domain).is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn normalized_domain(input: &str) -> Option<String> {
+    let input = input.trim().trim_start_matches("*.");
+    if input.is_empty() || input.contains(['/', '\\', '@', ' ', '?', '#', ':', '%']) { return None; }
+    let url = Url::parse(&format!("https://{input}")).ok()?;
+    let host = url.host_str()?.trim_end_matches('.');
+    if host.len() > 253 || !host.contains('.') || host.parse::<std::net::IpAddr>().is_ok() ||
+        !host.split('.').all(|label| !label.is_empty() && label.len() <= 63 &&
+            !label.starts_with('-') && !label.ends_with('-') &&
+            label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')) {
+        return None;
+    }
+    Some(host.to_owned())
+}
+
+struct SiteTarget {
+    host: String,
+    port: u16,
+    authority: String,
+    absolute: String,
+    path: String,
+    connect: bool,
+    body_offset: usize,
+}
+
+impl SiteTarget {
+    fn parse(request: &[u8]) -> Option<Self> {
+        let end = request.windows(4).position(|bytes| bytes == b"\r\n\r\n")?;
+        let headers = std::str::from_utf8(&request[..end]).ok()?;
+        let mut fields = headers.lines().next()?.split_ascii_whitespace();
+        let connect = fields.next()? == "CONNECT";
+        let target = fields.next()?;
+        let url = if connect {
+            if target.contains(['/', '\\', '@', '?', '#']) ||
+                target.rsplit_once(':')?.1.parse::<u16>().is_err() { return None; }
+            Url::parse(&format!("https://{target}")).ok()?
+        } else {
+            let url = Url::parse(target).ok()?;
+            if url.scheme() != "http" || url.fragment().is_some() { return None; }
+            url
+        };
+        if !url.username().is_empty() || url.password().is_some() { return None; }
+        let host = url.host_str()?.trim_start_matches('[').trim_end_matches(']').to_owned();
+        let port = url.port_or_known_default()?;
+        if port == 0 { return None; }
+        let authority = match if connect { Some(port) } else { url.port() } {
+            Some(port) => format!("{}:{port}", url.host_str()?),
+            None => url.host_str()?.to_owned(),
+        };
+        let mut path = url.path().to_owned();
+        if let Some(query) = url.query() {
+            path.push('?');
+            path.push_str(query);
+        }
+        Some(Self { host, port, authority, absolute: url.into(), path, connect, body_offset: end + 4 })
+    }
+
+    fn origin_request(&self, request: &[u8]) -> Vec<u8> {
+        self.http_request(request, &self.path)
+    }
+
+    fn http_request(&self, request: &[u8], uri: &str) -> Vec<u8> {
+        let headers = std::str::from_utf8(&request[..self.body_offset - 4]).unwrap();
+        let mut lines = headers.split("\r\n");
+        let mut first = lines.next().unwrap().split_ascii_whitespace();
+        let method = first.next().unwrap();
+        let version = first.nth(1).unwrap();
+        let mut rewritten = format!("{method} {uri} {version}\r\nHost: {}\r\n", self.authority);
+        for line in lines {
+            if !line.split_once(':').is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("host")) {
+                rewritten.push_str(line);
+                rewritten.push_str("\r\n");
+            }
+        }
+        rewritten.push_str("\r\n");
+        let mut rewritten = rewritten.into_bytes();
+        rewritten.extend_from_slice(&request[self.body_offset..]);
+        rewritten
     }
 }
 
@@ -184,6 +362,45 @@ mod tests {
         assert_eq!(authorize(request, Some("a1b2")).unwrap(), forwarded);
         assert_eq!(authorize(request, None).unwrap(), forwarded);
         assert!(authorize(b"GET / HTTP/1.1\r\nProxy-Authorization: Basic a1b2\r\n\r\n", Some("a1b2")).is_none());
+    }
+
+    #[test]
+    fn matches_only_enabled_domain_groups_and_custom_domains() {
+        let mut settings = SiteProxy {
+            sites: 2 | 4,
+            domains: vec![
+                CustomSite { domain: " *.Research.Example. ".into(), enabled: true },
+                CustomSite { domain: "disabled.example".into(), enabled: false },
+            ],
+            ..Default::default()
+        };
+        settings.normalize().unwrap();
+        assert!(settings.matches("cas-server.xethub.hf.co"));
+        assert!(settings.matches("objects.githubusercontent.com"));
+        assert!(settings.matches("downloads.research.example."));
+        assert!(!settings.matches("www.google.com"));
+        assert!(!settings.matches("disabled.example"));
+        assert!(!settings.matches("notresearch.example"));
+        assert!(!settings.matches("github.com.unrelated.example"));
+        settings.domains.push(CustomSite { domain: "research.example".into(), enabled: false });
+        assert!(settings.normalize().is_err());
+        assert!(normalized_domain("http://example.com/page").is_none());
+    }
+
+    #[test]
+    fn splits_requests_by_target_and_preserves_origin_path_body_and_port() {
+        let request = b"POST http://API.Example.com:8090/a?b=c HTTP/1.1\r\nHost: ignored.test\r\nContent-Length: 4\r\n\r\ndata";
+        let target = SiteTarget::parse(request).unwrap();
+        assert_eq!((target.host.as_str(), target.port), ("api.example.com", 8090));
+        assert_eq!(target.origin_request(request),
+            b"POST /a?b=c HTTP/1.1\r\nHost: api.example.com:8090\r\nContent-Length: 4\r\n\r\ndata");
+        let request = b"CONNECT [2001:db8::10]:443 HTTP/1.1\r\n\r\nhello";
+        let target = SiteTarget::parse(request).unwrap();
+        assert!(target.connect);
+        assert_eq!(target.host, "2001:db8::10");
+        assert_eq!(target.authority, "[2001:db8::10]:443");
+        assert_eq!(&request[target.body_offset..], b"hello");
+        assert!(SiteTarget::parse(b"CONNECT github.com@bad.test:443 HTTP/1.1\r\n\r\n").is_none());
     }
 
     #[tokio::test]

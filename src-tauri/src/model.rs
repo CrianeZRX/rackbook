@@ -52,6 +52,7 @@ pub struct Account {
     pub privilege: Privilege,
     /// The local Mixed port explicitly authorized for this account's automatic VPN.
     pub vpn_auto_port: Option<u16>,
+    pub(crate) vpn_site_proxy: Option<crate::vpn_proxy::SiteProxy>,
 }
 
 impl Default for Account {
@@ -67,6 +68,7 @@ impl Default for Account {
             has_sudo_password: false,
             privilege: Privilege::Unknown,
             vpn_auto_port: None,
+            vpn_site_proxy: None,
         }
     }
 }

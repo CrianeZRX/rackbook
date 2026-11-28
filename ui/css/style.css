@@ -256,6 +256,12 @@ tr.prow:hover .act { opacity: 1; }
 .crew-proxy-tools { display: flex; gap: 8px 12px; flex-wrap: wrap; }
 .crew-proxy-tools label { display: inline-flex; align-items: center; gap: 4px; }
 .crew-proxy-tools input { accent-color: var(--red); }
+.crew-proxy-domains:empty { display: none; }
+.crew-proxy-domain { justify-content: space-between; }
+.crew-proxy-domain-name { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.crew-proxy-domain-name input { accent-color: var(--red); }
+.crew-proxy-domain-name span { overflow-wrap: anywhere; }
+.crew-proxy-editor input { flex: 1 1 9rem; width: auto; min-width: 0; }
 .crew-disk { gap: 8px; }
 #crew-disk-list { max-height: 18rem; overflow: auto; }
 #crew-disk-list:empty { display: none; }

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import sys
 import tempfile
@@ -163,7 +164,7 @@ def stage_text(changes, path, content, mode=None):
         changes.append((path, content.encode("utf-8"), mode))
 
 
-def configure(home, xdg, local_port, tools, url):
+def configure(home, xdg, local_port, tools, url, sites=0):
     home = home.resolve()
     directory = user_path(home, home / PROXY_DIR)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -209,13 +210,16 @@ def configure(home, xdg, local_port, tools, url):
 
         profile_data = f"{local_port} {tools}\n{url}\n{json.dumps(pip_record)}\n"
         changes.append((profile, profile_data.encode("utf-8"), 0o600))
+        web_env = user_path(home, directory / "web.env")
+        shell_config = f"export http_proxy={shlex.quote(url)}\nexport https_proxy=\"$http_proxy\" HTTPS_PROXY=\"$http_proxy\"\n"
+        changes.append((web_env, shell_config.encode("utf-8") if sites else None, 0o600))
         apply_files(changes)
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     try:
-        configure(Path.home(), os.environ.get("XDG_CONFIG_HOME"), local_port, tools, proxy_url)
+        configure(Path.home(), os.environ.get("XDG_CONFIG_HOME"), local_port, tools, proxy_url, sites=sites)
     except ValueError as error:
         print(str(error) if str(error).startswith(("配置", "工具", "pip", "现有", "Conda")) else "无法解析当前用户的代理配置", file=sys.stderr)
         raise SystemExit(1)
