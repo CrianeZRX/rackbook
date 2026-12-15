@@ -1,3 +1,4 @@
+import { every } from '../watch.js';
 import { invoke } from '../api.js';
 import { say, privilege, canSudo, active, server } from '../state.js';
 import { card, btn, delegate, confirm, meter, textSheet } from '../ui.js';
@@ -138,6 +139,10 @@ export function mount(el, { id }) {
     logs: async (b) => { const r = await invoke('docker', { id, args: `logs --tail 300 --timestamps ${shq(b.dataset.t)} 2>&1`, timeout: 30 }); textSheet('docker logs --tail 300', b.dataset.t, r.out || r.err); },
   });
   render();
-  (async () => { while (alive) { await load(loaded); for (let i = 0; i < 60 && alive; i++) await new Promise((r) => setTimeout(r, 100)); } })();
-  return { update() { terminal?.update(); }, destroy() { alive = false; terminal?.destroy(); } };
+  // read once now, then every few seconds for as long as someone is looking at the page
+  let reading = false;
+  const reread = async () => { if (reading || !alive) return; reading = true; try { await load(loaded); } finally { reading = false; } };
+  reread();
+  const stopRereading = every(6000, reread);
+  return { update() { terminal?.update(); }, destroy() { alive = false; stopRereading(); terminal?.destroy(); } };
 }

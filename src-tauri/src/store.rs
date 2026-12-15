@@ -3,14 +3,14 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::json;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::collector::{self, Raw};
+use crate::collector::{self, Raw, Want};
 use crate::model::*;
 use crate::secrets;
 use crate::ssh::{Auth, Conn, Endpoint, KnownHosts};
@@ -40,12 +40,59 @@ fn valid_crew_name(user: &str) -> bool {
     })
 }
 
+const NEVER: f64 = f64::INFINITY;
+/// A host's name, system and tools hardly ever change.
+const HOST_EVERY: f64 = 600.0;
+
+/// What the windows are showing, as they report it. Sampling follows the audience.
+#[derive(Clone, Debug, PartialEq)]
+struct View {
+    /// the main window's page says it can be seen: not covered, not on another desktop
+    visible: bool,
+    /// the window itself is minimised, whatever its page believes
+    minimized: bool,
+    /// it is on the star chart, where every ship is drawn
+    fleet: bool,
+    /// the ship whose page is open
+    ship: Option<Uuid>,
+    /// that page is on a tab that shows processes and graphics cards
+    detail: bool,
+    /// the floating panel is on screen
+    float: bool,
+}
+
+/// How closely a ship is being watched right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Watch {
+    /// its own page is open on the readings
+    Detail,
+    /// the star chart is showing every ship
+    Fleet,
+    /// only its row in the sidebar is on screen
+    Side,
+    /// the main window is away and the floating panel lists it
+    Float,
+    /// nothing on screen shows it
+    Idle,
+}
+
+/// Seconds between readings of each part of a snapshot.
+struct Pace {
+    base: f64,
+    disks: f64,
+    gpus: f64,
+    procs: f64,
+}
+
 pub struct Store {
     pub data_dir: PathBuf,
     pub servers: RwLock<Vec<ServerConfig>>,
     pub live: RwLock<HashMap<Uuid, Live>>,
     pub prefs: RwLock<Prefs>,
     pub backgrounded: RwLock<bool>,
+    view: RwLock<View>,
+    /// rouses the polling loops when the audience changes
+    wake: tokio::sync::Notify,
     prev: Mutex<HashMap<Uuid, Raw>>,
     conns: tokio::sync::Mutex<HashMap<Uuid, Arc<Conn>>>,
     dial_locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
@@ -80,6 +127,9 @@ impl Store {
             live: RwLock::new(live),
             prefs: RwLock::new(prefs),
             backgrounded: RwLock::new(false),
+            // until the window says otherwise, it has just opened on the star chart
+            view: RwLock::new(View { visible: true, minimized: false, fleet: true, ship: None, detail: false, float: false }),
+            wake: tokio::sync::Notify::new(),
             prev: Mutex::new(HashMap::new()),
             conns: tokio::sync::Mutex::new(HashMap::new()),
             dial_locks: Mutex::new(HashMap::new()),
@@ -201,6 +251,10 @@ impl Store {
     }
 
     fn emit_live(&self, id: Uuid) {
+        // With no window showing, nobody reads this; a window fetches the whole state when it comes back.
+        if self.audience() == (false, false) {
+            return;
+        }
         let l = self.live.read().unwrap().get(&id).cloned();
         if let Some(l) = l {
             (self.emit)("live", json!({ "id": id, "live": l }));
@@ -617,6 +671,138 @@ exec userdel -- {q}"#)
         }
     }
 
+    // ---------- who is watching ----------
+
+    fn look(&self, change: impl FnOnce(&mut View)) {
+        let before = self.audience();
+        let changed = {
+            let mut view = self.view.write().unwrap();
+            let was = view.clone();
+            change(&mut view);
+            *view != was
+        };
+        if changed {
+            self.watched(before);
+        }
+    }
+
+    /// The audience changed: let the polling loops pick their pace again, and bring a window that was
+    /// away up to date on everything that happened without it.
+    fn watched(&self, before: (bool, bool)) {
+        self.wake.notify_waiters();
+        if self.audience().0 && !before.0 {
+            let ids: Vec<Uuid> = self.live.read().unwrap().keys().copied().collect();
+            for id in ids {
+                self.emit_live(id);
+            }
+        }
+    }
+
+    /// The main window says what it is showing: "fleet", "settings" or a ship's id.
+    pub fn set_view(&self, visible: bool, pane: &str, detail: bool) {
+        let ship = Uuid::parse_str(pane).ok();
+        self.look(|view| {
+            view.visible = visible;
+            view.fleet = pane == "fleet";
+            view.ship = ship;
+            view.detail = detail && ship.is_some();
+        });
+    }
+
+    pub fn set_minimized(&self, minimized: bool) {
+        self.look(|view| view.minimized = minimized);
+    }
+
+    pub fn set_float_shown(&self, shown: bool) {
+        self.look(|view| view.float = shown);
+    }
+
+    pub fn set_backgrounded(&self, backgrounded: bool) {
+        let before = self.audience();
+        *self.backgrounded.write().unwrap() = backgrounded;
+        if !backgrounded {
+            // the window is being put back on screen; it reports for itself from here on
+            let mut view = self.view.write().unwrap();
+            view.visible = true;
+            view.minimized = false;
+        }
+        self.watched(before);
+    }
+
+    /// Whether the main window and the floating panel are in a position to show a new reading.
+    pub fn audience(&self) -> (bool, bool) {
+        let view = self.view.read().unwrap();
+        (view.visible && !view.minimized && !*self.backgrounded.read().unwrap(), view.float)
+    }
+
+    fn watch(&self, id: Uuid) -> Watch {
+        let (main, float) = self.audience();
+        if main {
+            let view = self.view.read().unwrap();
+            return if view.fleet {
+                Watch::Fleet
+            } else if view.ship == Some(id) && view.detail {
+                Watch::Detail
+            } else {
+                Watch::Side
+            };
+        }
+        let listed = float && {
+            let prefs = self.prefs.read().unwrap();
+            prefs.float_servers.is_empty() || prefs.float_servers.contains(&id)
+        };
+        if listed { Watch::Float } else { Watch::Idle }
+    }
+
+    /// The counters are cheap and move every second; the rest is read as often as someone can see it change.
+    fn pace(&self, id: Uuid, cfg: &ServerConfig, live: &Live) -> Pace {
+        let every = cfg.interval.max(1.0);
+        let mut pace = match self.watch(id) {
+            Watch::Detail => {
+                // A rate needs two readings: take the second one early instead of a whole interval later.
+                let waiting = live.snap.as_ref().is_some_and(|s| !s.process_cpu_ready && !s.procs.is_empty());
+                Pace { base: 1.0, disks: 30.0, gpus: every, procs: if waiting { 1.0 } else { every } }
+            }
+            Watch::Fleet => Pace { base: 1.0, disks: 30.0, gpus: every, procs: NEVER },
+            Watch::Side => Pace { base: 3.0, disks: 60.0, gpus: every.max(15.0), procs: NEVER },
+            Watch::Float => {
+                let shown = self.prefs.read().unwrap().float_metrics.iter().any(|m| m == "gpu");
+                Pace { base: 3.0, disks: 60.0, gpus: if shown { every.max(10.0) } else { 60.0 }, procs: NEVER }
+            }
+            Watch::Idle => Pace { base: 30.0, disks: 300.0, gpus: 120.0, procs: NEVER },
+        };
+        if live.gpuless {
+            pace.gpus = pace.gpus.max(HOST_EVERY);
+        }
+        pace
+    }
+
+    /// What to read from a ship now, or when to look again if nothing is due yet.
+    fn plan(&self, id: Uuid, cfg: &ServerConfig) -> Result<Want, Instant> {
+        let lives = self.live.read().unwrap();
+        let Some(live) = lives.get(&id).filter(|l| l.phase == "online" && l.snap.is_some()) else {
+            // first contact: everything a newly connected ship shows
+            return Ok(Want { host: true, disks: true, gpus: true, procs: self.watch(id) == Watch::Detail });
+        };
+        let pace = self.pace(id, cfg, live);
+        let now = Instant::now();
+        let when = |last: Option<Instant>, every: f64| {
+            (every != NEVER).then(|| last.map_or(now, |at| at + Duration::from_secs_f64(every)))
+        };
+        let read = live.sampled;
+        let [base, host, disks, gpus, procs] = [
+            when(read.base, pace.base), when(read.host, HOST_EVERY), when(read.disks, pace.disks),
+            when(read.gpus, pace.gpus), when(read.procs, pace.procs),
+        ];
+        // parts that fall due within a moment of each other travel together
+        let ripe = |at: Option<Instant>| at.is_some_and(|at| at <= now + Duration::from_millis(50));
+        let want = Want { host: ripe(host), disks: ripe(disks), gpus: ripe(gpus), procs: ripe(procs) };
+        if ripe(base) || want.any() {
+            return Ok(want);
+        }
+        Err([base, host, disks, gpus, procs].into_iter().flatten().min().unwrap_or(now + Duration::from_secs(1)))
+    }
+
     // ---------- polling ----------
 
     pub fn start(self: &Arc<Self>) {
@@ -637,26 +823,27 @@ exec userdel -- {q}"#)
                 if cfg.paused {
                     return;
                 }
-                let started = tokio::time::Instant::now();
-                let full = me.live.read().unwrap().get(&id).map_or(true, |l| {
-                    l.phase != "online" || l.snap.as_ref().map_or(true, |snap| {
-                        collector::now() + 0.025 - snap.details_time >= cfg.interval.max(1.0)
-                    })
-                });
-                me.poll_sample(id, full).await;
-                let (offline, details_time) = me.live.read().unwrap().get(&id)
-                    .map_or((false, 0.0), |l| (l.phase == "offline", l.snap.as_ref().map_or(0.0, |s| s.details_time)));
+                // armed before the plan is made, so a change of audience in between is not missed
+                let woken = me.wake.notified();
+                tokio::pin!(woken);
+                woken.as_mut().enable();
+                let want = match me.plan(id, &cfg) {
+                    Ok(want) => want,
+                    Err(later) => {
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(later.into()) => {}
+                            _ = &mut woken => {}
+                        }
+                        continue;
+                    }
+                };
+                let read = me.poll_sample(id, want).await;
+                let offline = me.live.read().unwrap().get(&id).is_some_and(|l| l.phase == "offline");
                 if offline {
                     tokio::time::sleep(Duration::from_secs_f64(cfg.interval.max(15.0))).await;
-                } else {
-                    let next_quick = started + Duration::from_secs(1);
-                    let until_full = cfg.interval.max(1.0) - (collector::now() - details_time);
-                    let next = if until_full > 0.025 && until_full < 1.0 {
-                        next_quick.min(tokio::time::Instant::now() + Duration::from_secs_f64(until_full))
-                    } else {
-                        next_quick
-                    };
-                    tokio::time::sleep_until(next).await;
+                } else if !read {
+                    // another reading of this ship is under way, or it changed under us: no hurry
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             }
         });
@@ -669,17 +856,19 @@ exec userdel -- {q}"#)
         }
     }
 
+    /// Read everything now, whoever is watching.
     pub async fn poll(&self, id: Uuid) {
-        self.poll_sample(id, true).await;
+        self.poll_sample(id, Want::ALL).await;
     }
 
-    async fn poll_sample(&self, id: Uuid, full: bool) {
-        let Some(cfg) = self.server(id) else { return };
+    /// Read the counters and whatever else `want` names. False when no reading was recorded.
+    async fn poll_sample(&self, id: Uuid, want: Want) -> bool {
+        let Some(cfg) = self.server(id) else { return false };
         if cfg.paused {
-            return;
+            return false;
         }
         let lock = self.sample_locks.lock().unwrap().entry(id).or_default().clone();
-        let Ok(_sample) = lock.try_lock() else { return };
+        let Ok(_sample) = lock.try_lock() else { return false };
         let connecting = {
             let mut m = self.live.write().unwrap();
             let l = m.entry(id).or_default();
@@ -698,46 +887,77 @@ exec userdel -- {q}"#)
             !current.paused && current.host == cfg.host && current.port == cfg.port && current.active_account == cfg.active_account
         });
         let probed = self.live.read().unwrap().get(&id).and_then(|l| l.probed);
-        let res: Result<(), String> = async {
+        let res: Result<bool, String> = async {
             self.conn(id).await?;
             if probed != cfg.active().map(|a| a.id) {
                 self.probe(id).await;
             }
-            let (cmd, timeout) = if full { ("sh -s", 25) } else { ("sh -s -- quick", 8) };
+            let (cmd, script) = want.command();
+            let started = Instant::now();
             let sample_started = collector::now();
-            let o = self.run_bytes(id, cmd, Some(collector::SCRIPT.as_bytes()), timeout).await?;
+            let o = self.run_bytes(id, &cmd, script, if want.any() { 25 } else { 8 }).await?;
             let out = String::from_utf8_lossy(&o.out);
             let prev = self.prev.lock().unwrap().get(&id).cloned();
-            let (mut snap, raw) = collector::build(&out, prev.as_ref()).ok_or_else(|| {
+            // The script ends with a marker; the bare counters are whole only if the command ran to its end.
+            let built = if want.any() || o.code >= 0 { collector::build(&out, want, prev.as_ref()) } else { None };
+            let (mut snap, mut raw) = built.ok_or_else(|| {
                 let e = String::from_utf8_lossy(&o.err).trim().to_string();
                 if e.is_empty() { "没读到完整数据（目标是 Linux 吗？）".to_string() } else { e }
             })?;
             if !same_target() {
-                return Ok(());
+                return Ok(false);
             }
-            self.prev.lock().unwrap().insert(id, raw);
-            let was_down;
+            let (was_down, cores, cards);
             {
                 let mut m = self.live.write().unwrap();
                 let l = m.entry(id).or_default();
                 was_down = l.phase != "online";
-                if full {
-                    snap.details_time = sample_started;
-                } else {
-                    if let Some(previous) = &l.snap {
-                        snap.details_time = previous.details_time;
-                        snap.mounts.clone_from(&previous.mounts);
-                        snap.gpus.clone_from(&previous.gpus);
-                        snap.tcp = previous.tcp;
+                // A ship that was out of touch starts from a clean sheet. Otherwise this reading keeps
+                // whatever it did not ask for from the one before.
+                let previous = l.snap.take().filter(|_| !was_down);
+                let rebooted = previous.as_ref().is_some_and(|p| snap.uptime < p.uptime);
+                if let Some(previous) = previous {
+                    if !want.host {
+                        snap.hostname = previous.hostname;
+                        snap.kernel = previous.kernel;
+                        snap.os = previous.os;
                         snap.has_docker = previous.has_docker;
-                        if snap.uptime < previous.uptime {
-                            snap.details_time = 0.0;
-                        } else {
-                            snap.procs.clone_from(&previous.procs);
-                            snap.users.clone_from(&previous.users);
+                    }
+                    if !want.disks { snap.mounts = previous.mounts; }
+                    if !want.gpus { snap.gpus = previous.gpus; }
+                    if !want.any() { snap.tcp = previous.tcp; }
+                    if !rebooted { snap.details_time = previous.details_time; }
+                    if !want.procs && !rebooted {
+                        // Processes are only read while someone has the page open. Left alone for long, the
+                        // list is dropped rather than shown as current, and its CPU baseline with it.
+                        let fresh = l.sampled.procs.is_some_and(|at| started.duration_since(at).as_secs_f64() <= (3.0 * cfg.interval).max(15.0));
+                        if fresh {
+                            snap.procs = previous.procs;
+                            snap.users = previous.users;
                             snap.process_cpu_ready = previous.process_cpu_ready;
+                            snap.procs_time = previous.procs_time;
+                        } else {
+                            raw.forget_processes();
+                            l.sampled.procs = None;
                         }
                     }
+                }
+                if was_down || rebooted {
+                    // everything is due again on the next round
+                    l.sampled = Sampled::default();
+                    l.gpuless = false;
+                }
+                l.sampled.base = Some(started);
+                if want.host { l.sampled.host = Some(started); }
+                if want.disks { l.sampled.disks = Some(started); }
+                if want.gpus {
+                    l.sampled.gpus = Some(started);
+                    l.gpuless = snap.gpus.is_empty();
+                    snap.details_time = sample_started;
+                }
+                if want.procs {
+                    l.sampled.procs = Some(started);
+                    snap.procs_time = sample_started;
                 }
                 if prev.is_some() {
                     History::push(&mut l.hist.cpu, snap.cpu);
@@ -747,42 +967,50 @@ exec userdel -- {q}"#)
                     History::push(&mut l.hist.io_r, snap.io_read);
                     History::push(&mut l.hist.io_w, snap.io_write);
                     History::push(&mut l.hist.load, snap.load.first().copied().unwrap_or(0.0));
-                    if full {
+                    if want.gpus {
                         let g = if snap.gpus.is_empty() { 0.0 } else { snap.gpus.iter().map(|g| g.util).sum::<f64>() / snap.gpus.len() as f64 };
                         History::push(&mut l.hist.gpu, g);
                     }
                 }
-                l.snap = Some(snap.clone());
+                cores = snap.cores;
+                cards = snap.gpus.len();
+                l.snap = Some(snap);
                 l.phase = "online".into();
                 l.error.clear();
                 l.last_update = collector::now();
             }
+            self.prev.lock().unwrap().insert(id, raw);
             if was_down {
                 let role = self.privilege(id).role_name();
-                self.say(format!("「{}」接通了：{} 核{}。以{}身份登舰。", cfg.title(), snap.cores,
-                    if snap.gpus.is_empty() { String::new() } else { format!("，{} 块显卡", snap.gpus.len()) }, role), "ok");
+                self.say(format!("「{}」接通了：{} 核{}。以{}身份登舰。", cfg.title(), cores,
+                    if cards == 0 { String::new() } else { format!("，{cards} 块显卡") }, role), "ok");
             }
-            Ok(())
+            Ok(true)
         }
         .await;
 
         let still_active = same_target();
-        if let Err(e) = res {
-            if still_active {
-                let was = self.live.read().unwrap().get(&id).map(|l| l.phase == "offline").unwrap_or(false);
-                self.drop_conn(id).await;
-                self.set_live(id, |l| {
-                    l.phase = "offline".into();
-                    l.error = e.clone();
-                });
-                if !was {
-                    self.say(format!("「{}」失联：{e}", cfg.title()), "warn");
+        match res {
+            Err(e) => {
+                if still_active {
+                    let was = self.live.read().unwrap().get(&id).map(|l| l.phase == "offline").unwrap_or(false);
+                    self.drop_conn(id).await;
+                    self.set_live(id, |l| {
+                        l.phase = "offline".into();
+                        l.error = e.clone();
+                    });
+                    if !was {
+                        self.say(format!("「{}」失联：{e}", cfg.title()), "warn");
+                    }
                 }
-                return;
+                false
             }
-        }
-        if still_active {
-            self.emit_live(id);
+            Ok(read) => {
+                if still_active {
+                    self.emit_live(id);
+                }
+                read
+            }
         }
     }
 

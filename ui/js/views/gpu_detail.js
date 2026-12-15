@@ -1,5 +1,6 @@
 // One GPU up close: the engine firing on its test stand, every gauge nvidia-smi gives, four live charts and the
 // processes riding on this card.
+import { animate } from '../watch.js';
 import { invoke } from '../api.js';
 import { liveOf, onChange, ext, say } from '../state.js';
 import { modal, btn, delegate, meter } from '../ui.js';
@@ -11,7 +12,7 @@ import { esc } from '../fmt.js';
 
 export function openGpu(id, index) {
   const gpu = () => liveOf(id).snap?.gpus?.find((g) => g.index === index);
-  let procs = null, loading = false, raf = 0, off = null;
+  let procs = null, loading = false, stop = null, off = null;
 
   const stats = (g) => {
     const memF = g.memTotal > 0 ? g.memUsed / g.memTotal : 0;
@@ -81,15 +82,13 @@ export function openGpu(id, index) {
       sketchAll(m);
       refresh(m);
       const cv = m.querySelector('#gscene');
-      const loop = (t) => {
-        if (!m.isConnected) { off?.(); return; }
+      stop = animate((t) => {
+        if (!m.isConnected) { stop?.(); off?.(); return; }
         const g = gpu(); if (g) gpuDetailScene(cv, g, t / 1000);
-        raf = requestAnimationFrame(loop);
-      };
-      raf = requestAnimationFrame(loop);
+      }, { el: cv });
       off = onChange((what) => { if (what === 'live') refresh(m); });
-      delegate(m, { close: () => { cancelAnimationFrame(raf); off?.(); close(); }, procs: () => loadProcs(m) });
+      delegate(m, { close: () => { stop?.(); off?.(); close(); }, procs: () => loadProcs(m) });
       loadProcs(m);
     },
-  }).then(() => { cancelAnimationFrame(raf); off?.(); });
+  }).then(() => { stop?.(); off?.(); });
 }

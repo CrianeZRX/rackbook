@@ -65,7 +65,7 @@ async fn end_to_end() {
     assert!(s2.users.iter().any(|u| u.user == "root" && u.procs > 0 && u.rss > 0.0));
 
     // embedded terminal: a real PTY shell, keystrokes in, output out
-    let tid = st.term_open(id, 100, 30).await.expect("shell");
+    let tid = st.term_open(id, 100, 30, None).await.expect("shell");
     st.term_write(&tid, b"echo rb-$((40+2)); tty\n").await.unwrap();
     let mut seen = false;
     for _ in 0..40 {

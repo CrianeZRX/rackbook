@@ -109,7 +109,7 @@ flowchart LR
   Core --> K["OS keychain<br>Credential Manager · Keychain · Secret Service"]
 ```
 
-- One collector script reads `/proc`, `df`, `ip` and, when present, `nvidia-smi` or amdgpu sysfs and `docker stats`. It runs every few seconds over an existing connection.
+- Sampling keeps nothing running on the server and follows what you are looking at. The gauges come from one `grep` over a handful of `/proc` files, about once a second while the window is in view. Disks (`df`), GPUs (`nvidia-smi` or amdgpu sysfs) and the process list are read on slower clocks of their own, and the process list only while a ship's page is open. With the window out of sight or in the tray, everything slows down.
 - Each command opens its own channel, so a slow `docker logs` never blocks the gauges.
 - Uploads and downloads stream through `cat` and `tar`, so there's no SFTP subsystem to configure.
 
@@ -128,6 +128,18 @@ npx tauri build     # make an installer for this system
 - **Only the UI:** serve `ui/` with any static server (`python3 -m http.server`) and open `index.html`. Without the Rust core it runs on a built-in imaginary fleet.
 
 Pushing a `v*` tag builds all three platforms in GitHub Actions and attaches the installers to a release.
+
+### Updates
+
+An installed Rackbook looks at the latest release shortly after it starts and every few hours after that. When there is a newer one, an **Update to v…** button appears in the sidebar: one click downloads it, checks its signature against the public key built into the app, installs it over the running copy and restarts. Automatic checks can be turned off in **Settings → About**.
+
+For a build to take part, it needs a signing key pair:
+
+1. `npx tauri signer generate -w ~/.tauri/rackbook.key` makes the pair. Keep the private key safe: without it, installed copies can no longer be updated.
+2. Put the public key in `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`.
+3. Add the private key to the repository's secrets as `TAURI_SIGNING_PRIVATE_KEY` (and its password, if any, as `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`).
+
+With the secret present, the release run also signs the update files and attaches `latest.json`, the file installed copies read. Without it, releases are built as before and are not offered in-app.
 
 ## The teardown film
 

@@ -6,6 +6,7 @@ import { C, fitCanvas, ink, marker, dot as kdot } from '../kit.js';
 import * as F from '../fmt.js';
 import { esc } from '../fmt.js';
 import { tr } from '../i18n.js';
+import { animate } from '../watch.js';
 
 function spark(cv, values, color, maxY) {
   const { ctx, w, h } = fitCanvas(cv);
@@ -47,7 +48,7 @@ export function mount(el, { go, editServer }) {
       ${totalCard('traffic', 'Traffic')}${totalCard('storage', 'Storage', C.tan)}</div>
     <div class="kicker" id="catTitle">舰船名录</div>
     <div class="cards" id="cards"></div>
-    <div class="foot">基础指标约每秒更新，显卡、进程和磁盘容量按舰船的刷新间隔采样。</div>
+    <div class="foot">基础指标约每秒更新，显卡按舰船的刷新间隔采样，磁盘容量约半分钟读一次，进程只在打开舰船页面时读取；窗口不在眼前时全部放慢。</div>
   </div>`;
   el.querySelector('#legend').innerHTML = ['ok', 'warn', 'hot', 'down', 'parked'].map((h) => `<span class="row" style="gap:4px">${dot(h)}<span>${healthLabel[h]}</span></span>`).join('&nbsp;&nbsp;');
   const cv = el.querySelector('#chart');
@@ -55,9 +56,7 @@ export function mount(el, { go, editServer }) {
   const totals = Object.fromEntries([...el.querySelectorAll('[data-total]')].map((node) => [node.dataset.total, node]));
   const cards = el.querySelector('#cards');
   let cardOrder = [];
-  let raf = 0, alive = true;
-  const loop = (t) => { if (!alive) return; drawChart(cv, t / 1000); raf = requestAnimationFrame(loop); };
-  raf = requestAnimationFrame(loop);
+  const stop = animate((t) => drawChart(cv, t / 1000), { el: cv });
   cv.addEventListener('click', (e) => {
     const r = cv.getBoundingClientRect();
     const id = chartHit(cv, e.clientX - r.left, e.clientY - r.top);
@@ -156,7 +155,7 @@ export function mount(el, { go, editServer }) {
     }
   };
   update();
-  return { update, destroy: () => { alive = false; cancelAnimationFrame(raf); } };
+  return { update, destroy: stop };
 }
 
 export { spark };

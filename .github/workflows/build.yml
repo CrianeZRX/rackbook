@@ -37,7 +37,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev patchelf
       - run: npm ci
-      - run: npx tauri build ${{ matrix.args }}
+      # Installed copies only accept an update whose signature matches the key built into them. With the
+      # private half of that key in this repository's secrets, the files an update needs are built and signed
+      # as well; without it this is the same build as ever, and the release simply is not offered in-app.
+      - name: Build
+        shell: bash
+        env:
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ -n "$SIGNING_KEY" ]; then
+            export TAURI_SIGNING_PRIVATE_KEY="$SIGNING_KEY" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$SIGNING_KEY_PASSWORD"
+            npx tauri build ${{ matrix.args }} --config '{"bundle":{"createUpdaterArtifacts":true}}'
+          else
+            npx tauri build ${{ matrix.args }}
+          fi
       - name: Package macOS installer (.pkg)
         if: matrix.os == 'macos-latest'
         shell: bash
@@ -57,6 +71,8 @@ jobs:
             src-tauri/target/**/release/bundle/appimage/*.AppImage
             src-tauri/target/**/release/bundle/dmg/*.dmg
             src-tauri/target/**/release/bundle/pkg/*.pkg
+            src-tauri/target/**/release/bundle/macos/*.app.tar.gz
+            src-tauri/target/**/release/bundle/**/*.sig
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -64,8 +80,12 @@ jobs:
     runs-on: ubuntu-latest
     permissions: { contents: write }
     steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: .github/scripts }
       - uses: actions/download-artifact@v4
         with: { path: dist }
+      - name: Describe the release for installed copies
+        run: node .github/scripts/latest-json.mjs dist "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY"
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/**/*

@@ -1,3 +1,4 @@
+import { every } from '../watch.js';
 import { invoke } from '../api.js';
 import { say, server, liveOf, privilege, canSudo, isCaptain, roleName, privDetail, active } from '../state.js';
 import { card, btn, badge, delegate, confirm, modal, prompt, titleBlock } from '../ui.js';
@@ -323,6 +324,6 @@ export function mount(el, { id, editServer }) {
   };
 
   setZoom(); update();
-  const timer = setInterval(load, 30_000);
-  return { update, destroy() { destroyed = true; clearInterval(timer); cabinResize.disconnect(); userProxy.destroy(); } };
+  const stopRereading = every(30_000, load);
+  return { update, destroy() { destroyed = true; stopRereading(); cabinResize.disconnect(); userProxy.destroy(); } };
 }

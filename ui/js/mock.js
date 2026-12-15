@@ -155,6 +155,8 @@ export async function invoke(cmd, a) {
       { name: 'nas', host: '192.168.1.20', port: 22, user: 'admin', keyPath: '', source: 'PuTTY', note: '' },
     ];
     case 'get_state': return { servers, live, prefs, backgrounded: false };
+    // the browser preview is not an installed copy: nothing to update
+    case 'update_status': case 'check_update': case 'install_update': return { phase: 'unsupported', current: '', version: '', progress: 0, error: '' };
     case 'set_prefs':
       prefs = a.prefs;
       try {
@@ -176,7 +178,7 @@ export async function invoke(cmd, a) {
     case 'disconnect_all': servers.forEach((s) => (s.paused = true)); emit('servers', servers); tick(); return;
     case 'refresh': tick(); return;
     case 'switch_account': sv(a.id).activeAccount = a.account; emit('servers', servers); say('已切换登舰账户（预览）。'); return;
-    case 'reprobe': case 'set_sudo_password': case 'forget_host_key': case 'open_terminal': case 'go_background': case 'show_main': case 'float_resize': case 'reset_float': case 'quit_app': return;
+    case 'set_view': case 'reprobe': case 'set_sudo_password': case 'forget_host_key': case 'open_terminal': case 'go_background': case 'show_main': case 'float_resize': case 'reset_float': case 'quit_app': return;
     case 'test_connection': return 'Linux 6.8.0 · web-01 · root · 舰长 (root)（预览）';
     case 'docker_via_sudo': return navigatorOn(a.id);
     case 'write_file': return { out: '', err: '', code: 0 };

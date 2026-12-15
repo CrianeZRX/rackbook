@@ -1,3 +1,4 @@
+import { every } from '../watch.js';
 import { invoke } from '../api.js';
 import { active, liveOf, server } from '../state.js';
 import { esc } from '../fmt.js';
@@ -225,9 +226,9 @@ export function mountUserProxy(el, id) {
     'remove-site': button => apply(status.tools, status.sites,
       status.domains.filter((_, index) => index !== Number(button.dataset.siteIndex))),
   });
-  const timer = setInterval(() => {
+  const stopRereading = every(15_000, () => {
     if (account && !pending && (status?.tools || status?.auto?.port || selectedSites())) load(true);
-  }, 15_000);
+  });
   update();
-  return { update, destroy() { destroyed = true; clearInterval(timer); } };
+  return { update, destroy() { destroyed = true; stopRereading(); } };
 }

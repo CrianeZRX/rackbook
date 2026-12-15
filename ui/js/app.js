@@ -1,3 +1,5 @@
+import { updatePending, updateBusy, updateLabel, startUpdate } from './update.js';
+import { setView, watching, onWatch } from './watch.js';
 import { paperTooth, sketchAll, wash, WASHES } from './kit.js';
 import { invoke, listen, isTauri, openDialog } from './api.js';
 import { S, boot, onChange, changed, say, server, liveOf, active, title, display, health, phaseText, onlineCount, memFrac, roleName } from './state.js';
@@ -26,6 +28,7 @@ function shell() {
           ${btn('＋ 新舰船', { act: 'new', cls: 'solid chip' })}${btn('从配置导入…', { act: 'import', cls: 'chip', title: '自动查找 ~/.ssh/config 和 PuTTY 里已经配置好的服务器' })}
           ${btn('设置', { act: 'settings', cls: 'chip' })}${btn('转入后台', { act: 'bg', cls: 'chip', title: '关闭主窗口但继续监控；任务栏右下角出现舰船图标，可选弹出悬浮窗' })}
         </div>
+        <div class="side-actions" id="side-update"></div>
         <label class="row side-language" style="gap:6px" title="Language"><span style="font-size:0.9375rem">🌐</span><select id="langSel" class="field sk" data-notr style="flex:1;min-width:0;padding:2px 6px;font-size:0.875rem">${LANGS.map(([k, n]) => `<option value="${k}">${n}</option>`).join('')}</select></label>
       </div>
     </aside>
@@ -43,6 +46,7 @@ function shell() {
     import: () => importServers(),
     settings: () => go('settings'),
     bg: () => goBackground(),
+    update: () => startUpdate(),
     ship: (el) => go(el.dataset.id),
   });
   document.getElementById('ships').addEventListener('contextmenu', (e) => {
@@ -71,6 +75,9 @@ function renderSidebar(changedShips) {
   const nf = document.getElementById('navFleet');
   nf.classList.toggle('on', S.pane === 'fleet');
   nf.classList.toggle('lit', S.pane === 'fleet');
+  const offer = updatePending() ? btn(updateLabel(), { act: 'update', cls: 'solid chip', disabled: updateBusy(), title: '下载新版本，覆盖安装后自动重启' }) : '';
+  const slot = document.getElementById('side-update');
+  if (slot.dataset.shown !== offer) { slot.dataset.shown = offer; slot.innerHTML = offer; sketchAll(slot); }
   nf.innerHTML = `<span class="red" style="font-size:1.125rem;font-weight:700">✦</span><div><div class="h" style="font-size:1.125rem">星图 · 舰队总览</div><div class="mono muted" style="font-size:0.6875rem">${S.servers.length} 艘 · ${onlineCount()} 在航</div></div>`;
   const ships = document.getElementById('ships');
   const shipRow = (s, i) => {
@@ -120,6 +127,7 @@ export function go(pane, tab) {
   } else if (tab) {
     current.view?.update?.('tab');
   }
+  setView(S.pane, S.tab);
   renderSidebar();
   sketchAll();
 }
@@ -187,7 +195,7 @@ export async function editServer(id) {
       ${titleBlock(isNew ? 'New ship · 新舰船入列' : "Ship's log · 修改", isNew ? '添加舰船（服务器）' : title(d), '内置 SSH：支持密钥、带口令的密钥和密码登录')}
       <div class="row"><b style="width:80px;text-align:right">舰名</b><input class="field sk" data-g="name" placeholder="例如 web-01" value="${esc(d.name)}"></div>
       <div class="row"><b style="width:80px;text-align:right">主机</b><input class="field sk mono" data-g="host" placeholder="IP 或域名" value="${esc(d.host)}"><b>端口</b><input class="field sk mono" style="width:90px" data-g="port" value="${d.port}"></div>
-      <div class="row"><b style="width:80px;text-align:right" title="显卡、进程和磁盘容量按此间隔采样">刷新间隔</b><input class="field sk mono" style="width:70px" data-g="interval" value="${d.interval}"><span>秒</span><span class="spacer"></span>${!isNew ? btn('忘记主机指纹', { act: 'forget', cls: 'chip', title: '服务器重装后指纹会变，确认无误再点' }) : ''}</div>
+      <div class="row"><b style="width:80px;text-align:right" title="显卡和进程按此间隔采样；进程只在打开这艘船的页面时读取">刷新间隔</b><input class="field sk mono" style="width:70px" data-g="interval" value="${d.interval}"><span>秒</span><span class="spacer"></span>${!isNew ? btn('忘记主机指纹', { act: 'forget', cls: 'chip', title: '服务器重装后指纹会变，确认无误再点' }) : ''}</div>
       <div class="row"><b style="width:80px;text-align:right">船体颜色</b>${WASHES.map((w) => `<span data-act="wash" data-w="${w}" style="cursor:pointer;width:22px;height:22px;border-radius:50%;background:${wash(w)};border:${d.wash === w ? '2.4px solid #c8372f' : '1px solid #231e16'}"></span>`).join('')}</div>
       <div class="row"><span class="kicker">登舰账户 · 角色</span><span class="spacer"></span>${btn('＋ 添加账户', { act: 'addAcct', cls: 'chip' })}</div>
       <div class="foot">角色按 sudo 权限自动判定：有 sudo 的是舰长，没有的是领航员。所有密码只存在 Windows 凭据管理器里。</div>
@@ -331,7 +339,9 @@ async function main() {
   await listen('navigate', ({ server: sid }) => { if (sid) go(sid); });
   go('fleet');
   renderStatus();
-  setInterval(renderStatus, 1000);
+  // the clock in the corner: no need to keep it ticking for nobody
+  setInterval(() => { if (watching()) renderStatus(); }, 1000);
+  onWatch(() => { if (watching()) renderStatus(); });
   document.addEventListener('keydown', (e) => {
     if (e.ctrlKey && e.key === 'n') { e.preventDefault(); editServer(null); }
     if (e.ctrlKey && e.shiftKey && (e.key === 'B' || e.key === 'b')) { e.preventDefault(); goBackground(); }

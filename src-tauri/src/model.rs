@@ -210,8 +210,12 @@ pub struct UserUse {
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub time: f64,
+    /// When the graphics cards were last read; the counters are newer.
     #[serde(default)]
     pub details_time: f64,
+    /// When the processes were last read. They are only read while someone has the ship's page open.
+    #[serde(default)]
+    pub procs_time: f64,
     #[serde(default)]
     pub process_cpu_ready: bool,
     pub hostname: String,
@@ -266,6 +270,16 @@ impl History {
     }
 }
 
+/// When each part of a ship's snapshot was last read from the server.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sampled {
+    pub base: Option<std::time::Instant>,
+    pub host: Option<std::time::Instant>,
+    pub disks: Option<std::time::Instant>,
+    pub gpus: Option<std::time::Instant>,
+    pub procs: Option<std::time::Instant>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Live {
@@ -279,6 +293,11 @@ pub struct Live {
     pub probed: Option<Uuid>,
     #[serde(skip)]
     pub docker_sudo: bool,
+    #[serde(skip)]
+    pub sampled: Sampled,
+    /// The last look found no graphics card, so there is no hurry to look again.
+    #[serde(skip)]
+    pub gpuless: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -311,6 +330,8 @@ pub struct Prefs {
     pub font_scale: u16,
     pub fleet_name: String,
     pub ship_class_thresholds: Option<ShipClassThresholds>,
+    /// look for a newer Rackbook without being asked
+    pub auto_update: bool,
 }
 
 impl Default for Prefs {
@@ -329,6 +350,7 @@ impl Default for Prefs {
             font_scale: 100,
             fleet_name: String::new(),
             ship_class_thresholds: None,
+            auto_update: true,
         }
     }
 }

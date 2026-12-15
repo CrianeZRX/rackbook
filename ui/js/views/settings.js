@@ -1,3 +1,4 @@
+import { updatePending, updateBusy, updateLabel, updateNote, startUpdate } from '../update.js';
 import { invoke, isTauri } from '../api.js';
 import { S, say, title, display, SHIP_CLASS_TIERS, shipClassThreshold } from '../state.js';
 import { card, btn, check, delegate, titleBlock } from '../ui.js';
@@ -82,7 +83,11 @@ export function mount(el) {
         <div class="kicker" style="margin-top:4px">纸张不透明度 ${Math.round((p.floatOpacity ?? 0.96) * 100)}%</div>
         <input type="range" min="50" max="100" value="${Math.round((p.floatOpacity ?? 0.96) * 100)}" id="op" style="width:260px;accent-color:#c8372f">
         <div class="row">${btn('把悬浮窗放回右上角', { act: 'reset', cls: 'chip' })}<span class="foot">悬浮窗按住任意位置可以拖动，位置会被记住；双击某艘舰船即可登舰。</span></div>`, { kicker: 'Floating window', title: '悬浮窗' })}
-      ${card(`<div>Rackbook ${isTauri ? 'for Windows' : '（浏览器预览）'} · 星际舰队 v2.0</div>
+      ${card(`<div>Rackbook ${isTauri ? 'for Windows' : '（浏览器预览）'} · 星际舰队 <span data-notr>v${esc(S.update.current || '2.0')}</span></div>
+        ${S.update.phase === 'unsupported' ? (isTauri ? '<div class="foot">这一份不支持自动更新：不是安装版，或者构建时没有配置更新签名。</div>' : '') : `
+        ${check('自动检查新版本（启动后不久，以及之后每隔几小时）', p.autoUpdate !== false, 'autoUpdate')}
+        <div class="row">${updatePending() ? btn(updateLabel(), { act: 'update', cls: 'solid chip', disabled: updateBusy() }) : ''}${btn('检查更新', { act: 'checkUpdate', cls: 'chip', disabled: updateBusy() })}<span class="foot">${esc(updateNote())}</span></div>
+        <div class="foot">新版本从 GitHub Releases 下载，安装前用内置的公钥校验签名；覆盖安装后自动重启，配置和凭据不受影响。</div>`}
         <div class="foot">配置在 %APPDATA%\\local.rackbook.app\\servers.json；所有密码、私钥口令和 sudo 密码只存在 Windows 凭据管理器（名称以 Rackbook 开头）。主机指纹首次连接时记录，变化时会拒绝连接。</div>
         <div>${btn('退出 Rackbook', { act: 'quit', cls: 'danger' })}</div>`, { kicker: 'About', title: '关于' })}
     </div>`;
@@ -137,10 +142,13 @@ export function mount(el) {
       set({ floatServers: ids.length === S.servers.length ? [] : ids });
     },
     alerts: () => set({ floatAlertsOnly: !S.prefs.floatAlertsOnly }),
+    autoUpdate: () => set({ autoUpdate: S.prefs.autoUpdate === false }),
+    update: () => startUpdate(),
+    checkUpdate: () => { invoke('check_update').catch((error) => say('没查到更新：' + error, 'refuse')); },
     reset: () => { invoke('reset_float'); say('悬浮窗位置已重置到右上角。', 'ok'); },
     goBg: () => (isTauri ? invoke('go_background') : say('浏览器预览里没有后台模式。', 'refuse')),
     quit: () => invoke('quit_app'),
   });
   render();
-  return { update: (what) => { if (what === 'prefs' || what === 'servers') render(); }, destroy() { alive = false; } };
+  return { update: (what) => { if (what === 'prefs' || what === 'servers' || what === 'update') render(); }, destroy() { alive = false; } };
 }

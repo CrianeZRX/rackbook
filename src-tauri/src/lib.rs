@@ -4,6 +4,7 @@ pub mod model;
 pub mod secrets;
 pub mod ssh;
 pub mod store;
+mod update;
 mod vpn_proxy;
 mod vpn_session;
 mod vpn_udp;
@@ -31,6 +32,8 @@ fn uid(s: &str) -> Result<Uuid, String> {
 struct FloatWindowState {
     requested: Mutex<LogicalSize<f64>>,
     track_moves: AtomicBool,
+    /// the panel's window is being put together on another thread
+    building: AtomicBool,
 }
 
 fn float_axis(origin: i32, extent: u32, logical: f64, scale: f64, saved: Option<i32>, align_end: bool) -> (i32, u32) {
@@ -107,23 +110,50 @@ mod float_position_tests {
     }
 }
 
+/// The floating panel is a web page of its own, with its own process and memory, so its window exists only
+/// while the panel is on screen.
 fn sync_float(app: &AppHandle) {
     let store = app.state::<Arc<Store>>();
-    let Some(w) = app.get_webview_window("float") else { return };
-    let bg = *store.backgrounded.read().unwrap();
-    let prefs = store.prefs.read().unwrap().clone();
-    let any = !store.servers.read().unwrap().is_empty();
-    if bg && prefs.float_enabled && any {
-        place_float(app, &w);
-        let _ = w.show();
-    } else {
-        let _ = w.hide();
+    let wanted = *store.backgrounded.read().unwrap()
+        && store.prefs.read().unwrap().float_enabled
+        && !store.servers.read().unwrap().is_empty();
+    store.set_float_shown(wanted);
+    match (app.get_webview_window("float"), wanted) {
+        (Some(w), true) => {
+            place_float(app, &w);
+            let _ = w.show();
+        }
+        (Some(w), false) => {
+            app.state::<FloatWindowState>().track_moves.store(false, Ordering::Relaxed);
+            let _ = w.destroy();
+        }
+        (None, true) => build_float(app),
+        (None, false) => {}
     }
+}
+
+fn build_float(app: &AppHandle) {
+    if app.state::<FloatWindowState>().building.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    // On Windows a window made from inside a command or an event handler deadlocks, so it gets its own thread.
+    std::thread::spawn(move || {
+        let built = app.config().app.windows.iter().find(|w| w.label == "float")
+            .and_then(|config| tauri::WebviewWindowBuilder::from_config(&app, config).ok())
+            .is_some_and(|builder| builder.build().is_ok());
+        app.state::<FloatWindowState>().building.store(false, Ordering::SeqCst);
+        if built {
+            // place and show it, or take it down again if it stopped being wanted meanwhile
+            sync_float(&app);
+        }
+    });
 }
 
 fn enter_background(app: &AppHandle) {
     let store = app.state::<Arc<Store>>();
-    *store.backgrounded.write().unwrap() = true;
+    store.set_backgrounded(true);
+    let _ = app.emit("background", true);
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.hide();
     }
@@ -137,7 +167,8 @@ fn enter_background(app: &AppHandle) {
 
 fn enter_foreground(app: &AppHandle, server: Option<String>) {
     let store = app.state::<Arc<Store>>();
-    *store.backgrounded.write().unwrap() = false;
+    store.set_backgrounded(false);
+    let _ = app.emit("background", false);
     if let Some(t) = app.tray_by_id("main") {
         let _ = t.set_visible(false);
     }
@@ -171,6 +202,14 @@ fn get_state(store: S) -> serde_json::Value {
         "prefs": *store.prefs.read().unwrap(),
         "backgrounded": *store.backgrounded.read().unwrap(),
     })
+}
+
+/// The main window reports what it is showing, so that ships nobody is looking at are read less often.
+#[tauri::command]
+fn set_view(window: WebviewWindow, store: S, visible: bool, pane: String, detail: bool) {
+    if window.label() == "main" {
+        store.set_view(visible, &pane, detail);
+    }
 }
 
 /// Servers already configured elsewhere: ~/.ssh/config (or a file the user picked) and PuTTY sessions.
@@ -461,14 +500,19 @@ fn open_terminal(store: S, id: String) -> Result<(), String> {
 
 #[tauri::command]
 fn set_prefs(app: AppHandle, store: S, mut prefs: Prefs) {
-    let relang = {
+    let (relang, look) = {
         let current = store.prefs.read().unwrap();
         prefs.float_x = current.float_x;
         prefs.float_y = current.float_y;
-        current.lang != prefs.lang
+        (current.lang != prefs.lang, prefs.auto_update && !current.auto_update)
     };
     let lang = prefs.lang.clone();
     store.save_prefs(prefs);
+    if look {
+        // switched back on: no need to wait hours for the next look
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move { update::check(&app, false).await; });
+    }
     if relang {
         if let Some(t) = app.tray_by_id("main") {
             if let Ok(m) = tray_menu(&app, &lang) { let _ = t.set_menu(Some(m)); }
@@ -525,6 +569,21 @@ fn quit_app(app: AppHandle) {
     quit(&app);
 }
 
+#[tauri::command]
+fn update_status(updates: State<update::Updates>) -> update::Status {
+    updates.status()
+}
+
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<update::Status, String> {
+    Ok(update::check(&app, true).await)
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    update::install(&app).await
+}
+
 // ---------------- app ----------------
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -534,20 +593,34 @@ pub fn run_app() {
         // brings the running Rackbook forward and exits, instead of opening a second, empty copy
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| enter_foreground(app, None)))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(FloatWindowState {
             requested: Mutex::new(LogicalSize::new(300.0, 240.0)),
             track_moves: AtomicBool::new(false),
+            building: AtomicBool::new(false),
         })
         .setup(|app| {
             let handle = app.handle().clone();
             let emit_handle = handle.clone();
             let emit: store::Emit = Arc::new(move |event: &str, payload: serde_json::Value| {
-                let _ = emit_handle.emit(event, payload);
+                if event != "live" {
+                    let _ = emit_handle.emit(event, payload);
+                    return;
+                }
+                // Readings are the bulk of the traffic: they go only to a window that is showing them.
+                let (main, float) = emit_handle.try_state::<Arc<Store>>().map_or((true, true), |store| store.audience());
+                for (shown, window) in [(main, "main"), (float, "float")] {
+                    if shown {
+                        let _ = emit_handle.emit_to(window, event, &payload);
+                    }
+                }
             });
             let dir = app.path().app_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("Rackbook"));
             let store = Store::new(dir, emit);
             app.manage(store.clone());
             tauri::async_runtime::spawn(async move { store.start() });
+            app.manage(update::Updates::new(app.package_info().version.to_string(), update::configured(app)));
+            update::watch(app.handle().clone());
 
             // tray icon: only visible while running in the background
             let lang = store_lang(app.handle());
@@ -600,6 +673,10 @@ pub fn run_app() {
                         quit(app);
                     }
                 }
+                // A minimised window's page does not always notice that nobody can see it.
+                ("main", WindowEvent::Resized(_) | WindowEvent::Focused(_)) => {
+                    app.state::<Arc<Store>>().set_minimized(window.is_minimized().unwrap_or(false));
+                }
                 ("float", WindowEvent::Moved(pos)) => {
                     if !app.state::<FloatWindowState>().track_moves.load(Ordering::Relaxed) {
                         return;
@@ -619,10 +696,10 @@ pub fn run_app() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            get_state, scan_configs, term_open, term_write, term_resize, term_close, save_server, delete_server, move_server, connect, disconnect, connect_all, disconnect_all,
+            get_state, set_view, scan_configs, term_open, term_write, term_resize, term_close, save_server, delete_server, move_server, connect, disconnect, connect_all, disconnect_all,
             refresh, switch_account, reprobe, set_sudo_password, test_connection, forget_host_key, run, sudo, docker, change_crew_account,
             docker_via_sudo, write_file, download, upload, open_terminal, set_prefs, go_background, show_main, get_user_proxy, set_user_proxy, cancel_user_proxy, set_vpn_auto_join, stop_vpn_session,
-            float_resize, float_drag, reset_float, quit_app
+            float_resize, float_drag, reset_float, quit_app, update_status, check_update, install_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running Rackbook");

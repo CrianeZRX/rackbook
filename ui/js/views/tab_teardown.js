@@ -6,6 +6,7 @@ import { gpuCardScene } from '../rockets.js';
 import { openGpu } from './gpu_detail.js';
 import * as F from '../fmt.js';
 import { esc } from '../fmt.js';
+import { animate } from '../watch.js';
 
 const CHARTS = [
   ['cpu', 'CPU', '处理器占用'], ['mem', 'Memory', '内存占用'],
@@ -41,16 +42,16 @@ export function mount(el, { id }) {
   const focus = page.querySelector('#teardown-details');
   const focusBody = focus.querySelector('.teardown-focus-body');
   const charts = Object.fromEntries([...page.querySelectorAll('[data-act="chart"]')].map((chart) => [chart.dataset.k, chart]));
-  let exploded = true, alive = true, raf = 0;
-  let frame = 0, renderedFocus;
-  const loop = (t) => {
-    if (!alive) return;
-    const l = liveOf(id); hero.snap = l.snap; hero.hl = health(l); hero.draw(t);
-    // engines: every other frame is plenty for a flicker
-    if (++frame % 2 === 0 && l.snap?.gpus?.length) page.querySelectorAll('canvas.engine').forEach((cv) => { const g = l.snap.gpus.find((x) => String(x.index) === cv.dataset.g); if (g) gpuCardScene(cv, g, t / 1000); });
-    raf = requestAnimationFrame(loop);
-  };
-  raf = requestAnimationFrame(loop);
+  let exploded = true;
+  let renderedFocus;
+  // the lid opening and closing is the one movement that has to be smooth
+  const stopHero = animate((t) => { const l = liveOf(id); hero.snap = l.snap; hero.hl = health(l); hero.draw(t); },
+    { el: hero.cv, rush: () => hero.moving });
+  // engines: a flicker needs fewer frames still
+  const stopEngines = animate((t) => {
+    const gpus = liveOf(id).snap?.gpus;
+    if (gpus?.length) page.querySelectorAll('canvas.engine').forEach((cv) => { const g = gpus.find((x) => String(x.index) === cv.dataset.g); if (g) gpuCardScene(cv, g, t / 1000); });
+  }, { fps: 12, el: page.querySelector('#bay') });
 
   const showFocus = () => {
     const [, name, kicker] = SUBS.find(([key]) => key === hero.focus);
@@ -199,5 +200,5 @@ export function mount(el, { id }) {
     sketchAll(page);
   };
   showFocus(); update();
-  return { update, destroy: () => { alive = false; cancelAnimationFrame(raf); } };
+  return { update, destroy: () => { stopHero(); stopEngines(); } };
 }

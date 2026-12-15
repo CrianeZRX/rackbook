@@ -1,3 +1,4 @@
+import { animate } from '../watch.js';
 import { invoke } from '../api.js';
 import { say, liveOf, server, privilege, canSudo, roleName, active, isCaptain } from '../state.js';
 import { btn, delegate, confirm, bar, textSheet } from '../ui.js';
@@ -45,7 +46,7 @@ export function mount(el, { id, openCrew }) {
     const l = liveOf(id);
     const snap = l.phase === 'online' ? l.snap : null;
     const ready = snap?.processCpuReady !== false;
-    const key = JSON.stringify([snap?.detailsTime ?? snap?.time, sortMem, query]);
+    const key = JSON.stringify([snap?.procsTime ?? snap?.detailsTime ?? snap?.time, sortMem, query]);
     if (procKey === key) return;
     procKey = key;
     let rows = (snap?.procs || []).slice();
@@ -65,7 +66,7 @@ export function mount(el, { id, openCrew }) {
   };
   // ---- crew in orbit: per-user CPU and memory, live ----
   const colourOf = (u) => { let h = 0; for (const ch of u) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return u === 'root' ? C.rose : wash(WASHES[h % WASHES.length]); };
-  let colours = {}, users = [], captains = new Set(), current = '', alive = true, raf = 0, userKey;
+  let colours = {}, users = [], captains = new Set(), current = '', alive = true, userKey;
   const motion = newOrbit();
   const orbitCanvas = el.querySelector('#orbit'), streamCanvas = el.querySelector('#ustream');
   const drawUserStream = () => userStream(streamCanvas, ext(id).users, users.map((u) => u.user).sort(), colours, liveOf(id).snap?.cores || 1);
@@ -76,7 +77,7 @@ export function mount(el, { id, openCrew }) {
     const cfg = server(id);
     current = active(cfg)?.user || '';
     captains = new Set(['root', ...(cfg?.accounts || []).filter((a) => isCaptain(a.privilege)).map((a) => a.user)]);
-    const key = JSON.stringify([snap?.detailsTime ?? snap?.time, current]);
+    const key = JSON.stringify([snap?.procsTime ?? snap?.detailsTime ?? snap?.time, current]);
     if (key === userKey) return;
     userKey = key;
     const ready = snap?.processCpuReady !== false;
@@ -104,15 +105,12 @@ export function mount(el, { id, openCrew }) {
       : `<div class="muted">${ready ? '当前没有符合显示条件的用户进程。' : '等第二次完整采样后才算得出各用户的 CPU。'}</div>`;
     drawUserStream();
   };
-  const orbitLoop = (t) => {
-    if (!alive) return;
-    if (!el.isConnected) { alive = false; return; }
+  const stopOrbit = animate((t) => {
+    if (!el.isConnected) { alive = false; stopOrbit(); return; }
     orbitScene(orbitCanvas, users, colours, t / 1000, {
       motion, center: (server(id)?.name || 'SERVER').slice(0, 10), current, captains,
     });
-    raf = requestAnimationFrame(orbitLoop);
-  };
-  raf = requestAnimationFrame(orbitLoop);
+  }, { el: orbitCanvas });
 
   const renderSvcs = () => {
     el.querySelector('#loadBtn').innerHTML = btn(loading ? '读取中…' : services ? '重读' : '读取', { act: 'loadSvc', disabled: loading });
@@ -181,5 +179,5 @@ export function mount(el, { id, openCrew }) {
     },
   });
   renderProcs(); renderSvcs(); renderUsers();
-  return { update: () => { renderProcs(); renderUsers(); }, destroy() { alive = false; cancelAnimationFrame(raf); streamResize.disconnect(); } };
+  return { update: () => { renderProcs(); renderUsers(); }, destroy() { alive = false; stopOrbit(); streamResize.disconnect(); } };
 }

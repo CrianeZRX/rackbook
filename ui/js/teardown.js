@@ -67,6 +67,8 @@ function order(ps, iso) {
 export class Teardown {
   constructor(cv) { this.cv = cv; this.from = 1; this.to = 1; this.start = 0; this.focus = 'cpu'; this.snap = null; this.hl = 'unknown'; }
   setExploded(on) { const now = performance.now(); this.from = this.e(now); this.to = on ? 1 : 0; this.start = now; }
+  /** The lid is on its way open or shut. */
+  get moving() { return this.from !== this.to && performance.now() - this.start < 950; }
   e(now) {
     const k = Math.min(1, Math.max(0, (now - this.start) / 900));
     const ease = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;

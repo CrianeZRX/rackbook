@@ -1,6 +1,6 @@
 [package]
 name = "rackbook"
-version = "2.3.9"
+version = "2.4.0"
 edition = "2021"
 description = "Rackbook — hand-drawn server fleet monitor"
 
@@ -23,10 +23,10 @@ tokio = { version = "1", features = ["full"] }
 russh = { version = "0.65", default-features = false, features = ["flate2", "ring", "rsa"] }
 anyhow = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
-regex = "1"
 dirs = "6"
 tar = "0.4"
 flate2 = "1"
+tauri-plugin-updater = "2"
 
 
 [profile.release]

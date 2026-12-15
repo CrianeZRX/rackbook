@@ -1,3 +1,4 @@
+import { setView } from '../watch.js';
 import { invoke } from '../api.js';
 import { S, say, server, liveOf, health, healthLabel, title, display, active, phaseText, shipClass, privilege, roleName, privDetail } from '../state.js';
 import { titleBlock, btn, dot, badge, delegate, popover } from '../ui.js';
@@ -46,6 +47,7 @@ export function mount(el, { id, editServer }) {
   };
 
   const mountTab = () => {
+    setView(id, S.tab);
     if (subKey === S.tab && sub) return;
     sub?.destroy?.();
     const body = el.querySelector('#dbody');

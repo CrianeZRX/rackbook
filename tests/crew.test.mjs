@@ -95,7 +95,9 @@ test('Linux process sampler reads CPU ticks even for names with spaces and closi
     writeFileSync(join(dir, 'uptime'), '42.00 97.00\n');
     writeFileSync(join(dir, 'ps'), `#!/bin/sh\nprintf '  ${pid} 1000 2048 alice worker ) pool\\n'\n`, { mode: 0o700 });
     const rust = readFileSync(new URL('../src-tauri/src/collector.rs', import.meta.url), 'utf8');
-    const script = rust.slice(rust.indexOf('echo @@PROCESSES'), rust.indexOf('echo @@TCP')).replaceAll('/proc/', dir + '/');
+    // the process part of the script: from its heading to the end of its `case` branch
+    const from = rust.indexOf('echo @@PROCESSES');
+    const script = rust.slice(from, rust.indexOf(';; esac', from)).replaceAll('/proc/', dir + '/');
     const out = execFileSync('sh', ['-c', script], { encoding: 'utf8', env: { ...process.env, PATH: dir + ':' + process.env.PATH } });
     assert.ok(out.includes(`${pid}\t1000\t3456\t40\t2048\talice\tworker ) pool\n`), out);
   } finally {

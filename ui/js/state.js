@@ -3,12 +3,15 @@ import { invoke, listen } from './api.js';
 import * as F from './fmt.js';
 import { setLang, tr, getLang } from './i18n.js';
 import { setTextScale } from './kit.js';
+import { setBackgrounded } from './watch.js';
 
 export const S = {
   servers: [],
   live: {},
   prefs: {},
   backgrounded: false,
+  // Rackbook's own updates: see update.js
+  update: { phase: 'unsupported', current: '', version: '', progress: 0, error: '' },
   pane: 'fleet',          // 'fleet' | 'settings' | server id
   tab: 'teardown',
   status: { text: '欢迎登舰。点左下角「＋ 新舰船」，记下第一艘。', tone: 'info' },
@@ -42,7 +45,8 @@ export async function boot() {
   S.live = st.live || {};
   S.prefs = st.prefs || {};
   setTextScale(S.prefs.fontScale);
-  S.backgrounded = st.backgrounded;
+  S.backgrounded = !!st.backgrounded;
+  setBackgrounded(S.backgrounded);
   let saved = null; try { saved = localStorage.getItem('rackbook.lang'); } catch {}
   setLang(S.prefs.lang || saved || '');
   if (!S.prefs.lang) { S.prefs.lang = getLang(); invoke('set_prefs', { prefs: S.prefs }); }
@@ -57,6 +61,9 @@ export async function boot() {
     if (relang) location.reload(); else changed('prefs');
   });
   await listen('status', ({ text, tone }) => say(text, tone));
+  await listen('background', (on) => { S.backgrounded = !!on; setBackgrounded(on); });
+  try { S.update = (await invoke('update_status')) || S.update; } catch {}
+  await listen('update', (status) => { S.update = status; changed('update'); });
 }
 
 export const server = (id) => S.servers.find((s) => s.id === id);
@@ -142,7 +149,7 @@ export const onlineCount = () => S.servers.filter((s) => liveOf(s.id).phase === 
 export const alertTotal = () => S.servers.reduce((n, s) => n + alerts(liveOf(s.id)).length + (liveOf(s.id).phase === 'offline' ? 1 : 0), 0);
 
 // ---------- client-side history the backend doesn't keep: each GPU, and each user's share ----------
-// ext(id) = { t: last snapshot time, gpu: { index: { util:[], mem:[], temp:[], power:[] } }, users: [{ name: cores }] }
+// ext(id) = { t: last GPU reading, pt: last process reading, gpu: { index: { util:[], mem:[], temp:[], power:[] } }, users: [{ name: cores }] }
 const EXT = {};
 const CAP = 150;
 const push = (a, v) => { a.push(v); if (a.length > CAP) a.shift(); };
@@ -150,15 +157,21 @@ export const ext = (id) => EXT[id] || (EXT[id] = { t: 0, gpu: {}, users: [] });
 function record(id, snap) {
   if (!snap) return;
   const e = ext(id);
+  // graphics cards and processes are read on their own schedules: each history grows only on a new reading
   const detailsTime = snap.detailsTime ?? snap.time;
-  if (!detailsTime || detailsTime === e.t) return;
-  e.t = detailsTime;
-  for (const g of snap.gpus || []) {
-    const h = e.gpu[g.index] || (e.gpu[g.index] = { util: [], mem: [], temp: [], power: [] });
-    push(h.util, g.util);
-    push(h.mem, g.memTotal > 0 ? (g.memUsed / g.memTotal) * 100 : 0);
-    push(h.temp, g.temp ?? 0);
-    push(h.power, g.power ?? 0);
+  if (detailsTime && detailsTime !== e.t) {
+    e.t = detailsTime;
+    for (const g of snap.gpus || []) {
+      const h = e.gpu[g.index] || (e.gpu[g.index] = { util: [], mem: [], temp: [], power: [] });
+      push(h.util, g.util);
+      push(h.mem, g.memTotal > 0 ? (g.memUsed / g.memTotal) * 100 : 0);
+      push(h.temp, g.temp ?? 0);
+      push(h.power, g.power ?? 0);
+    }
   }
-  if (snap.users && snap.processCpuReady !== false) push(e.users, Object.fromEntries(snap.users.map((u) => [u.user, u.cores])));
+  const procsTime = snap.procsTime ?? detailsTime;
+  if (procsTime && procsTime !== e.pt && snap.users && snap.processCpuReady !== false) {
+    e.pt = procsTime;
+    push(e.users, Object.fromEntries(snap.users.map((u) => [u.user, u.cores])));
+  }
 }
